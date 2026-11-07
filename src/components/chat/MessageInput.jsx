@@ -1,9 +1,27 @@
 "use client";
 
-import { useState } from "react";
-import { Image as ImageIcon, LoaderCircle, Mic, Send, Square } from "lucide-react";
+/* eslint-disable @next/next/no-img-element */
+
+import { useEffect, useRef, useState } from "react";
+import { Image as ImageIcon, LoaderCircle, Mic, Send, Square, Trash2 } from "lucide-react";
 import useAuth from "@/hooks/useAuth";
 import useLiveVoice from "@/hooks/useLiveVoice";
+import { IMAGE_MAX_BYTES, IMAGE_MAX_MB, IMAGE_SIZE_ERROR } from "@/lib/shared/limits";
+
+const IMAGE_ACCEPT = "image/jpeg,image/png,image/webp";
+const IMAGE_ALLOWED = new Set(["image/jpeg", "image/png", "image/webp"]);
+
+const formatBytes = (bytes) => {
+  if (!bytes) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1048576) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / 1048576).toFixed(1)} MB`;
+};
+
+const newClientId = () =>
+  typeof crypto !== "undefined" && crypto.randomUUID
+    ? crypto.randomUUID()
+    : `img-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
 const statusText = (state, active) =>
   active
@@ -20,6 +38,7 @@ const MessageInput = ({
   draft,
   onDraftChange,
   onSend,
+  onSendImage,
   sending,
   loadingMessages,
   receiverId,
@@ -28,6 +47,67 @@ const MessageInput = ({
   const { user } = useAuth();
   const senderLanguage = user?.dbUser?.language;
   const [usedVoice, setUsedVoice] = useState(false);
+
+  const fileInputRef = useRef(null);
+  const [imageFile, setImageFile] = useState(null);
+  const [imagePreviewUrl, setImagePreviewUrl] = useState("");
+  const [imageClientId, setImageClientId] = useState("");
+  const [imageStatus, setImageStatus] = useState("idle"); // idle | uploading
+  const [imageError, setImageError] = useState("");
+
+  // Release the local preview object URL on replace, remove, or unmount.
+  useEffect(() => {
+    if (!imagePreviewUrl) return undefined;
+    return () => URL.revokeObjectURL(imagePreviewUrl);
+  }, [imagePreviewUrl]);
+
+  const pickImage = () => fileInputRef.current?.click();
+
+  const removeImage = () => {
+    setImageFile(null);
+    setImagePreviewUrl("");
+    setImageClientId("");
+    setImageError("");
+  };
+
+  const onFileChange = (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = ""; // allow re-selecting the same file
+    if (!file) return;
+
+    if (!IMAGE_ALLOWED.has(file.type)) {
+      setImageError("Only JPEG, PNG, or WebP images are allowed.");
+      return;
+    }
+    if (file.size > IMAGE_MAX_BYTES) {
+      setImageError(IMAGE_SIZE_ERROR);
+      return;
+    }
+
+    setImageError("");
+    setImageClientId(newClientId());
+    setImageFile(file);
+    setImagePreviewUrl(URL.createObjectURL(file));
+  };
+
+  const sendImage = async () => {
+    if (!imageFile || imageStatus === "uploading") return; // no duplicate submit
+    setImageStatus("uploading");
+    setImageError("");
+    try {
+      await onSendImage?.(imageFile, imageClientId);
+      removeImage();
+    } catch (err) {
+      // Keep the selection + draft so the user can retry.
+      setImageError(
+        err?.status === 413
+          ? IMAGE_SIZE_ERROR
+          : err?.message || "Could not send the image."
+      );
+    } finally {
+      setImageStatus("idle");
+    }
+  };
 
   const voice = useLiveVoice({ receiverId, senderLanguage });
 
@@ -61,18 +141,86 @@ const MessageInput = ({
 
   return (
     <div className="border-t border-slate-200 bg-white p-3 sm:px-6 sm:py-4">
+      {imageFile && (
+        <div className="mx-auto mb-2 flex max-w-3xl flex-wrap items-center gap-3 rounded-2xl border border-slate-200 bg-white p-2">
+          <img
+            src={imagePreviewUrl}
+            alt="Selected image preview"
+            className="h-16 w-16 rounded-lg object-cover"
+          />
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-xs font-medium text-slate-700">
+              {imageFile.name}
+            </p>
+            <p className="text-[11px] text-slate-400">
+              {formatBytes(imageFile.size)}
+            </p>
+            {imageError && (
+              <p className="mt-0.5 text-[11px] text-rose-600" role="alert">
+                {imageError}
+              </p>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={removeImage}
+            disabled={imageStatus === "uploading"}
+            aria-label="Remove selected image"
+            className="flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-100 disabled:opacity-40"
+          >
+            <Trash2 className="h-4 w-4" />
+            Remove
+          </button>
+          <button
+            type="button"
+            onClick={sendImage}
+            disabled={imageStatus === "uploading"}
+            aria-label="Send photo"
+            className="flex items-center gap-1 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-amber-600 disabled:cursor-not-allowed disabled:bg-slate-300"
+          >
+            {imageStatus === "uploading" ? (
+              <LoaderCircle className="h-4 w-4 animate-spin" />
+            ) : (
+              <Send className="h-4 w-4" />
+            )}
+            {imageStatus === "uploading" ? "Sending…" : "Send photo"}
+          </button>
+        </div>
+      )}
+
+      {imageError && !imageFile && (
+        <p
+          className="mx-auto mb-2 max-w-3xl text-center text-[11px] text-rose-600"
+          role="alert"
+        >
+          {imageError}
+        </p>
+      )}
+
       <form
         onSubmit={onSend}
         className="mx-auto flex max-w-3xl items-end gap-2 rounded-2xl border border-slate-200 bg-slate-50 p-2 focus-within:border-amber-300 focus-within:ring-4 focus-within:ring-blue-50"
       >
         <button
           type="button"
-          title="Image uploads are not connected yet"
-          aria-label="Image uploads not available"
-          className="mb-0.5 rounded-xl p-2 text-slate-400"
+          onClick={pickImage}
+          disabled={!receiverId || loadingMessages || imageStatus === "uploading"}
+          title={`Attach a photo (JPEG, PNG, or WebP, up to ${IMAGE_MAX_MB} MB)`}
+          aria-label="Attach a photo"
+          className="mb-0.5 rounded-xl p-2 text-slate-500 transition hover:bg-slate-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 disabled:cursor-not-allowed disabled:opacity-40"
         >
           <ImageIcon className="h-5 w-5" />
         </button>
+
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept={IMAGE_ACCEPT}
+          onChange={onFileChange}
+          className="hidden"
+          aria-hidden="true"
+          tabIndex={-1}
+        />
 
         <textarea
           value={draft}

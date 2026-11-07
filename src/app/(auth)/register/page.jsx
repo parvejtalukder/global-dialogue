@@ -6,6 +6,7 @@ import Link from "next/link";
 import useAuth from "@/hooks/useAuth";
 import apiFetch from "@/utils/apiFetch";
 import toast, { ToastBar } from "react-hot-toast";
+import { IMAGE_MAX_BYTES, IMAGE_SIZE_ERROR } from "@/lib/shared/limits";
 import { redirect } from "next/navigation";
 import { FiImage } from "react-icons/fi";
 
@@ -35,8 +36,8 @@ const Page = () => {
       return;
     }
 
-    if (file.size > 5 * 1024 * 1024) {
-      toast.error("Image is too large. Maximum allowed size is 5 MB.");
+    if (file.size > IMAGE_MAX_BYTES) {
+      toast.error(IMAGE_SIZE_ERROR);
       e.target.value = "";
       return;
     }
@@ -265,7 +266,7 @@ const Page = () => {
                       className="file-input file-input-bordered h-12 w-full rounded-xl"
                     />
                     <p className="mt-2 text-xs text-base-content/50">
-                      JPG, PNG, or other supported image formats. Maximum 5 MB.
+                      JPG, PNG, or other supported image formats. Maximum 4 MB.
                     </p>
                   </div>
                 </div>

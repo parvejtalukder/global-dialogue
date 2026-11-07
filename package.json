@@ -12,6 +12,7 @@
     "test:queue": "node audit/queue/queue.test.mjs",
     "test:queue:hardening": "node audit/queue/queue.hardening.test.mjs",
     "test:queue:integration": "node audit/queue/integration/redis-mongo.integration.mjs",
+    "test:images": "node audit/images/image.unit.test.mjs && node audit/images/image.form.test.mjs && node audit/images/message-image.service.test.mjs && node audit/images/messages.render.test.mjs",
     "drain": "node --env-file=.env scripts/drain.mjs",
     "lint": "eslint"
   },

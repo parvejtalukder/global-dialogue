@@ -37,6 +37,7 @@ const Chat = () => {
     draft,
     setDraft,
     handleSend,
+    handleSendImage,
 
     error,
     dismissError,
@@ -85,6 +86,7 @@ const Chat = () => {
             onBack={closeMobileChat}
             onDraftChange={setDraft}
             onSend={handleSend}
+            onSendImage={handleSendImage}
             onDismissError={dismissError}
             onExploreMembers={handleFindPeople}
             onRequestLanguageSetup={() => setShowLanguagePopup(true)}

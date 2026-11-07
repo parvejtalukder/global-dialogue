@@ -26,9 +26,15 @@ export default async function apiFetch(path, options = {}) {
   const data = await response.json().catch(() => ({}));
 
   if (!response.ok || data.success === false) {
-    throw new Error(
-      data.message || `Request failed (${response.status})`
-    );
+    // Some platform errors (e.g. Vercel's 413 body-size limit) are not JSON.
+    const message =
+      data.message ||
+      (response.status === 413
+        ? "Upload is too large."
+        : `Request failed (${response.status})`);
+    const error = new Error(message);
+    error.status = response.status;
+    throw error;
   }
 
   return data;

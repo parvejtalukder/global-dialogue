@@ -19,6 +19,7 @@ const ChatWindow = ({
   onBack,
   onDraftChange,
   onSend,
+  onSendImage,
   onDismissError,
   onExploreMembers,
   onRequestLanguageSetup,
@@ -60,6 +61,7 @@ const ChatWindow = ({
             draft={draft}
             onDraftChange={onDraftChange}
             onSend={onSend}
+            onSendImage={onSendImage}
             sending={sending}
             loadingMessages={loadingMessages}
             receiverId={selectedUser?._id}

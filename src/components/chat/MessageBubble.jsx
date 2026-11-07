@@ -2,6 +2,8 @@
 
 import { CheckCheck, LoaderCircle, Mic } from "lucide-react";
 import { formatTime } from "@/utils/chatHelpers";
+import MessageImage from "@/components/chat/MessageImage";
+import { resolveImageSources } from "@/lib/client/messages";
 import {
   liveLabel,
   readableTranslation,
@@ -71,12 +73,8 @@ const MessageBubble = ({ message, currentUserId }) => {
       }
     }
 
-  const image =
-    typeof message.imageMessage === "string"
-      ? message.imageMessage
-      : message.imageMessage?.url;
+  const hasImage = Boolean(resolveImageSources(message));
 
-  
   return (
     <div
       className={`flex ${
@@ -88,13 +86,7 @@ const MessageBubble = ({ message, currentUserId }) => {
             ? "rounded-br-md bg-amber-500 text-white"
             : "rounded-bl-md border border-slate-200 bg-white text-slate-800"
         }`}>
-        {image && (
-          <img
-            src={image}
-            alt="Shared image"
-            className="mb-2 max-h-72 rounded-lg object-contain"
-          />
-        )}
+        {hasImage && <MessageImage message={message} />}
   
         {(text || placeholder) && (
           <p

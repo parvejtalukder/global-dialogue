@@ -4,40 +4,9 @@ import useAuth from "@/hooks/useAuth";
 import useChatSocket from "@/hooks/useChatSocket";
 import apiFetch from "@/utils/apiFetch";
 import { applyLiveMessage } from "@/lib/client/liveReducer";
+import { uniqueMessages, mergeMessages } from "@/lib/client/messages";
 import { getId, getPreview } from "@/utils/chatHelpers";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-
-
-const uniqueMessages = (previous, incoming) => {
-    const incomingId = String(incoming?._id ?? ""); 
-    if (!incomingId) return previous;   
-
-    const alreadyExists = previous.some(
-        (message) => String(message._id) === incomingId
-    );  
-    
-    if (alreadyExists) return previous; 
-    return [...previous, incoming];
-};
-
-
-const mergeMessages = (history, liveMessages) => {
-  const map = new Map();
-
-  for (const message of [...history, ...liveMessages]) {
-    const id = String(message?._id ?? "");
-
-    if (id) {
-      map.set(id, message);
-    }
-  }
-
-  return Array.from(map.values()).sort(
-    (a, b) =>
-      new Date(a.createdAt).getTime() -
-      new Date(b.createdAt).getTime()
-  );
-};
 
 
 const useChat = () => {
@@ -332,6 +301,36 @@ const useChat = () => {
         }
     };
 
+    const handleSendImage = useCallback(
+        async (file, clientId) => {
+        const receiverId = getId(selectedUser);
+
+        if (!receiverId) {
+            throw new Error("Select a conversation first.");
+        }
+
+        const form = new FormData();
+        form.append("image", file);
+        if (clientId) form.append("clientId", clientId);
+
+        const data = await apiFetch(
+            `/messages/image/${encodeURIComponent(receiverId)}`,
+            { method: "POST", body: form }
+        );
+
+        if (data.data) {
+            setMessages((previous) => uniqueMessages(previous, data.data));
+        }
+
+        void loadConversations().catch((error) => {
+          console.error("Conversation refresh failed:", error);
+        });
+
+        return data.data;
+        },
+        [selectedUser, loadConversations]
+    );
+
     const currentUserId = String(dbUser?._id ?? "");
 
     const visiblePeople = useMemo(() => {
@@ -404,6 +403,7 @@ const useChat = () => {
         draft,
         setDraft,
         handleSend,
+        handleSendImage,
 
         error,
         dismissError,

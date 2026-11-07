@@ -4,45 +4,15 @@ import {
   isCloudinaryConfigured,
 } from "@/lib/server/cloudinary";
 import { ApiError, handleApiError, json } from "@/lib/server/http";
+import {
+  ALLOWED_IMAGE_TYPES,
+  PROFILE_IMAGE_MAX_BYTES,
+  detectImageType,
+} from "@/lib/server/image";
+import { IMAGE_SIZE_ERROR } from "@/lib/shared/limits";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
-
-const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
-
-const allowedTypes = new Set([
-  "image/jpeg",
-  "image/png",
-  "image/webp",
-]);
-
-const detectImageType = (buffer) => {
-  if (!buffer || buffer.length < 12) {
-    return null;
-  }
-
-  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
-    return "image/jpeg";
-  }
-
-  if (
-    buffer[0] === 0x89 &&
-    buffer[1] === 0x50 &&
-    buffer[2] === 0x4e &&
-    buffer[3] === 0x47
-  ) {
-    return "image/png";
-  }
-
-  if (
-    buffer.subarray(0, 4).toString("ascii") === "RIFF" &&
-    buffer.subarray(8, 12).toString("ascii") === "WEBP"
-  ) {
-    return "image/webp";
-  }
-
-  return null;
-};
 
 const uploadToCloudinary = (buffer) => {
   return new Promise((resolve, reject) => {
@@ -75,15 +45,15 @@ export async function POST(request) {
       throw new ApiError(400, "Image file is required.");
     }
 
-    if (!allowedTypes.has(file.type)) {
+    if (!ALLOWED_IMAGE_TYPES.has(file.type)) {
       throw new ApiError(
         400,
         "Only JPEG, PNG, or WebP images are allowed."
       );
     }
 
-    if (file.size > MAX_IMAGE_BYTES) {
-      throw new ApiError(413, "Image must be 5 MB or smaller.");
+    if (file.size > PROFILE_IMAGE_MAX_BYTES) {
+      throw new ApiError(413, IMAGE_SIZE_ERROR);
     }
 
     const buffer = Buffer.from(await file.arrayBuffer());
