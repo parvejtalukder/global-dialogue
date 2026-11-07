@@ -30,6 +30,13 @@ import {
   isLeaseOwner,
 } from "../../src/lib/queue/leases.js";
 import { reconcileIntents, setMessageQueueState } from "../../src/lib/queue/reconcile.js";
+import { effectivePriority, weightedOrder } from "../../src/lib/queue/scheduler.js";
+import { requestTranslation } from "../../src/lib/queue/executor.js";
+import {
+  isMaintenance,
+  setMaintenance,
+  drainStatus,
+} from "../../src/lib/queue/maintenance.js";
 import { createLiveService } from "../../src/lib/server/live.js";
 import { applyTextTranslation } from "../../src/lib/server/translation-apply.js";
 
@@ -374,6 +381,122 @@ const main = async () => {
     await setMessageQueueState(db, m, "queued", later(500));
     ok("R12 setMessageQueueState sets state", (await db.collection("messages").findOne({ _id: m })).translationQueue.state === "queued");
   }
+
+  // 13. Retry transition + durable marker in ONE atomic update (no crash gap).
+  {
+    process.env.TRANSLATION_QUEUE = "1";
+    const db = createMockDB();
+    const svc = mkService(db);
+    const sender = { _id: new ObjectId() };
+    await svc.startSession({ sender, receiverId: new ObjectId().toString(), sessionId: "RT", senderLanguage: "en", receiverLanguage: "bn" });
+    await db.collection("messages").findOneAndUpdate(
+      { sessionId: "RT" },
+      {
+        $set: {
+          liveState: "failed",
+          transcriptRevision: 3,
+          "translation.attempt": 0,
+          transcript: { originalText: "x", senderLanguage: "en", receiverLanguage: "bn", revision: 3 },
+        },
+      }
+    );
+    const res = await svc.retryTranslation({ senderId: sender._id, sessionId: "RT" });
+    const doc = await db.collection("messages").findOne({ sessionId: "RT" });
+    ok(
+      "RT1 retry state + durable marker are one atomic write",
+      res.outcome === "finalizing" &&
+        doc.liveState === "finalizing" &&
+        doc.translationQueue &&
+        doc.translationQueue.state === "pending" &&
+        doc.translationQueue.kind === "VOICE_FINAL"
+    );
+    await reconcileIntents({ db, graceMs: 0, now: () => later(1000) });
+    const vf = (await db.collection("translation_intents").find({ kind: "VOICE_FINAL" }).toArray())[0];
+    ok("RT2 reconciler resolves revision from the message", Boolean(vf) && vf.revision === 3);
+    process.env.TRANSLATION_QUEUE = "0";
+  }
+
+  // 14. Aging: a waiting job's precedence rises over time (bounded wait).
+  {
+    const a = effectivePriority(JOB_KIND.TEXT, 0, { agingStepMs: 30000 });
+    const b = effectivePriority(JOB_KIND.TEXT, 90000, { agingStepMs: 30000 });
+    const c = effectivePriority(JOB_KIND.TEXT, 10 * 60000, { agingStepMs: 30000 });
+    ok("F6 aging raises precedence over waiting time", a === 10 && b === 7 && c === 1);
+  }
+
+  // 15. Weighted round-robin interleaves text among finals.
+  {
+    const order = weightedOrder([
+      { kind: JOB_KIND.VOICE_FINAL, createdAt: new Date(0) },
+      { kind: JOB_KIND.VOICE_FINAL, createdAt: new Date(0) },
+      { kind: JOB_KIND.TEXT, createdAt: new Date(0) },
+    ]);
+    ok("F8 weighted order prevents class domination", order.findIndex((i) => i.kind === JOB_KIND.TEXT) <= 2);
+  }
+
+  // 16. Class-reserved slots: text is never starved under sustained final load.
+  {
+    const redis = mkRedis();
+    const opts = { max: 2, reserveHi: 1, leaseMs: 10000, now: 1000 };
+    const h1 = await acquireGlobalSlot(redis, { ...opts, classType: "hi" });
+    const h2 = await acquireGlobalSlot(redis, { ...opts, classType: "hi" });
+    const t = await acquireGlobalSlot(redis, { ...opts, classType: "lo" });
+    ok("F7 hi work is capped to max-reserveHi", h1.acquired && !h2.acquired);
+    ok("F7b ordinary text always gets a reserved slot", t.acquired === true);
+  }
+
+  // 17. Maintenance stops admitting NEW work (no intent, no provider call).
+  {
+    process.env.TRANSLATION_QUEUE = "1";
+    process.env.QUEUE_MAINTENANCE = "1";
+    let directCalled = false;
+    const out = await requestTranslation(
+      { kind: "TEXT", messageId: new ObjectId() },
+      { direct: () => { directCalled = true; return "direct"; } }
+    );
+    ok("MN1 maintenance refuses new queue work", out.outcome === "maintenance" && directCalled === false);
+    ok("MN1b isMaintenance honours the env flag", (await isMaintenance({})) === true);
+    process.env.QUEUE_MAINTENANCE = "0";
+    process.env.TRANSLATION_QUEUE = "0";
+  }
+
+  // 18. Drain verification covers markers, intents, and queue jobs.
+  {
+    const redis = mkRedis();
+    await setMaintenance({ redis }, true);
+    ok("DR1 setMaintenance toggles the shared flag", await isMaintenance({ redis }));
+    const busyDb = {
+      collection: (name) => ({
+        countDocuments: async (filter) =>
+          name === "messages" ? 2 : filter && filter.status === "pending" ? 1 : 0,
+      }),
+    };
+    const busyQueue = { getJobCounts: async () => ({ waiting: 1, active: 0, delayed: 0 }) };
+    const busy = await drainStatus({ db: busyDb, queue: busyQueue });
+    ok("DR2 busy drain reports every layer", busy.markersPending === 2 && busy.intentsPending === 1 && busy.waiting === 1 && busy.settled === false);
+    const idleDb = { collection: () => ({ countDocuments: async () => 0 }) };
+    const idleQueue = { getJobCounts: async () => ({ waiting: 0, active: 0, delayed: 0 }) };
+    const idle = await drainStatus({ db: idleDb, queue: idleQueue });
+    ok("DR3 idle drain is settled", idle.settled === true && idle.markersSettled === true);
+  }
+
+  // 19. Fencing is enforced ATOMICALLY at result commit time.
+  {
+    const db = createMockDB();
+    const svc = mkService(db);
+    const sender = { _id: new ObjectId() };
+    await svc.startSession({ sender, receiverId: new ObjectId().toString(), sessionId: "FX", senderLanguage: "en", receiverLanguage: "bn" });
+    await svc.claimExecution({ sessionId: "FX", owner: "A" });
+    const applied = await svc.applyTranslation({ sessionId: "FX", revision: 1, forState: "live", translatedText: "A", status: "done", owner: "A" });
+    await svc.claimExecution({ sessionId: "FX", owner: "B" }); // newer worker takes over
+    const stale = await svc.applyTranslation({ sessionId: "FX", revision: 2, forState: "live", translatedText: "STALE", status: "done", owner: "A" });
+    const doc = await db.collection("messages").findOne({ sessionId: "FX" });
+    ok("FX1 owner-matched commit applies", applied !== null && applied.translation.translatedText === "A");
+    ok("FX2 superseded owner's commit is rejected atomically", stale === null && doc.translation.translatedText === "A");
+    const next = await svc.applyTranslation({ sessionId: "FX", revision: 2, forState: "live", translatedText: "B", status: "done", owner: "B" });
+    ok("FX3 new owner's commit applies", next !== null && next.translation.translatedText === "B");
+  }
+
 
   console.log(out.join("\n"));
   console.log(`SUMMARY queue.hardening (mocked): N=${pass + fail} pass=${pass} fail=${fail}`);

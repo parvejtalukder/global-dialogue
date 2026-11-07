@@ -178,9 +178,13 @@ export const createLiveService = ({ getDB, translateText, getIO, now = () => new
     status,
     claim,
     errorCode,
+    owner,
   }) {
     const col = await messages();
     const ts = now();
+    // Ownership is part of the ATOMIC commit filter, so a superseded worker's
+    // result can never be written once a newer worker has claimed execution.
+    const ownerFilter = owner ? { "translation.executionOwner": owner } : {};
     let updated;
     if (forState === "final") {
       const set = {
@@ -198,9 +202,9 @@ export const createLiveService = ({ getDB, translateText, getIO, now = () => new
         set["translation.errorCode"] = errorCode || "unknown";
         set["translation.failedRevision"] = revision;
       }
-      // Only the attempt that still holds the claim may finalize.
+      // Only the attempt that still holds the claim AND ownership may finalize.
       updated = await col.findOneAndUpdate(
-        { sessionId, liveState: LIVE_STATE.FINALIZING, "translation.claim": claim },
+        { sessionId, liveState: LIVE_STATE.FINALIZING, "translation.claim": claim, ...ownerFilter },
         { $set: set },
         { returnDocument: "after" }
       );
@@ -215,15 +219,28 @@ export const createLiveService = ({ getDB, translateText, getIO, now = () => new
         set["translation.failedRevision"] = revision;
         set["translation.status"] = "failed";
       }
-      // Live: only while still live and strictly newer than the stored revision.
+      // Live: only while still live, strictly newer than the stored revision,
+      // and (when fencing is on) still owned by this execution.
       updated = await col.findOneAndUpdate(
-        { sessionId, liveState: LIVE_STATE.LIVE, "translation.revision": { $lt: revision } },
+        { sessionId, liveState: LIVE_STATE.LIVE, "translation.revision": { $lt: revision }, ...ownerFilter },
         { $set: set },
         { returnDocument: "after" }
       );
     }
     if (updated) emit(updated);
     return updated;
+  }
+
+  // Atomically (re)assign execution ownership for a session. Because the OWNER
+  // is part of the result-commit filter, a newer worker's token makes any OLDER
+  // attempt's guarded write fail AT COMMIT — this is the atomic result fence.
+  async function claimExecution({ sessionId, owner }) {
+    const col = await messages();
+    return col.findOneAndUpdate(
+      { sessionId, liveState: { $in: [LIVE_STATE.LIVE, LIVE_STATE.FINALIZING] } },
+      { $set: { "translation.executionOwner": owner, updatedAt: now() } },
+      { returnDocument: "after" }
+    );
   }
 
   async function finalizeSession({ senderId, sessionId, revision, originalText }) {
@@ -350,6 +367,10 @@ export const createLiveService = ({ getDB, translateText, getIO, now = () => new
           "translation.forState": "live",
           "translation.status": "retrying",
           "translation.retrying": true,
+          // Durable recovery marker written in the SAME atomic update as the
+          // retry state transition (no gap). The reconciler resolves the
+          // revision from the message's authoritative transcriptRevision.
+          ...queueMarker("VOICE_FINAL", { sessionId, claim, forState: "final" }),
           updatedAt: ts,
         },
         $inc: { "translation.attempt": 1 },
@@ -358,24 +379,6 @@ export const createLiveService = ({ getDB, translateText, getIO, now = () => new
     );
     if (retried) {
       emit(retried);
-      if (queueConfig().enabled) {
-        await col.findOneAndUpdate(
-          { _id: retried._id },
-          {
-            $set: {
-              translationQueue: {
-                state: "pending",
-                kind: "VOICE_FINAL",
-                sessionId,
-                revision: retried.transcriptRevision,
-                claim,
-                forState: "final",
-                updatedAt: ts,
-              },
-            },
-          }
-        );
-      }
       scheduleTranslation(sessionId, {
         revision: retried.transcriptRevision,
         text: retried.transcript.originalText,
@@ -573,6 +576,7 @@ export const createLiveService = ({ getDB, translateText, getIO, now = () => new
     startSession,
     applySnapshot,
     applyTranslation,
+    claimExecution,
     finalizeSession,
     interruptSession,
     retryTranslation,

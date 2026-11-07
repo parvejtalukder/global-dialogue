@@ -35,36 +35,70 @@ export const isLeaseOwner = (value, owner) => value != null && value === owner;
 // ---- global concurrency slots ----
 export async function acquireGlobalSlot(
   redis,
-  { key = SLOT_KEY, max, leaseMs, token = defaultToken(), now = Date.now() }
-) {
-  if (!max || max <= 0) return { acquired: true, token, retryAfterMs: 0 };
-  await redis.zremrangebyscore(key, 0, now); // purge crashed/expired holders
-  const active = await redis.zcard(key);
-  const earliestRaw = await redis.zrange(key, 0, 0, "WITHSCORES");
-  const earliestExpiry =
-    earliestRaw && earliestRaw.length >= 2 ? Number(earliestRaw[1]) : 0;
-  const decision = slotDecision({ active, max, earliestExpiry, now, leaseMs });
-  if (!decision.acquired) {
-    return { acquired: false, token: null, retryAfterMs: decision.retryAfterMs };
+  {
+    key = SLOT_KEY,
+    max,
+    leaseMs,
+    token = defaultToken(),
+    now = Date.now(),
+    classType = "lo",
+    reserveHi = 0,
   }
-  await redis.zadd(key, now + leaseMs, token);
-  await redis.pexpire(key, leaseMs + 1000);
-  return { acquired: true, token, retryAfterMs: 0 };
+) {
+  if (!max || max <= 0) return { acquired: true, token, retryAfterMs: 0, classType };
+  const hiKey = slotKeyFor(key, "hi");
+  const loKey = slotKeyFor(key, "lo");
+  await redis.zremrangebyscore(hiKey, 0, now); // purge crashed/expired holders
+  await redis.zremrangebyscore(loKey, 0, now);
+  const hi = await redis.zcard(hiKey);
+  const lo = await redis.zcard(loKey);
+
+  if (classType === "hi") {
+    // High-priority work leaves `reserveHi` slots for non-high work.
+    const hiLimit = Math.max(1, max - reserveHi);
+    if (hi >= hiLimit) {
+      return { acquired: false, token: null, retryAfterMs: await earliestSlotWait(redis, hiKey, now, leaseMs) };
+    }
+  } else if (hi + lo >= max) {
+    return { acquired: false, token: null, retryAfterMs: await earliestSlotWait(redis, [hiKey, loKey], now, leaseMs) };
+  }
+
+  const target = classType === "hi" ? hiKey : loKey;
+  await redis.zadd(target, now + leaseMs, token);
+  await redis.pexpire(target, leaseMs + 1000);
+  return { acquired: true, token, retryAfterMs: 0, classType };
 }
 
 export async function renewGlobalSlot(
   redis,
-  { key = SLOT_KEY, token, leaseMs, now = Date.now() }
+  { key = SLOT_KEY, token, leaseMs, classType = "lo", now = Date.now() }
 ) {
-  await redis.zadd(key, now + leaseMs, token);
-  await redis.pexpire(key, leaseMs + 1000);
+  const target = slotKeyFor(key, classType === "hi" ? "hi" : "lo");
+  await redis.zadd(target, now + leaseMs, token);
+  await redis.pexpire(target, leaseMs + 1000);
   return true;
 }
 
 export async function releaseGlobalSlot(redis, { key = SLOT_KEY, token }) {
   if (!token) return 0;
-  return redis.zrem(key, token);
+  const a = await redis.zrem(slotKeyFor(key, "hi"), token);
+  const b = await redis.zrem(slotKeyFor(key, "lo"), token);
+  return a + b;
 }
+
+const slotKeyFor = (key, cls) => `${key}:${cls}`;
+
+const earliestSlotWait = async (redis, keys, now, leaseMs) => {
+  const list = Array.isArray(keys) ? keys : [keys];
+  let min = 0;
+  for (const k of list) {
+    const raw = await redis.zrange(k, 0, 0, "WITHSCORES");
+    const exp = raw && raw.length >= 2 ? Number(raw[1]) : 0;
+    if (exp > 0 && (min === 0 || exp < min)) min = exp;
+  }
+  const wait = min && min > now ? min - now : leaseMs;
+  return Math.max(1, wait);
+};
 
 // ---- per-session execution leases ----
 export async function acquireSessionLease(

@@ -1,25 +1,34 @@
 // REAL Redis + MongoDB integration suite for the shared translation queue.
 //
-// STATUS: BLOCKED — requires infrastructure that is NOT available here:
-//   * a running Redis server (redis://...)
-//   * a MongoDB instance reachable from the test host
-//   * the queue packages installed (bullmq, ioredis)
+// STATUS: BLOCKED — needs infrastructure NOT available here: a running Redis
+// server, a reachable MongoDB, and the queue packages (bullmq, ioredis).
 //
-// The mocked suites do NOT prove distributed guarantees. THIS file is the only
-// place that exercises real BullMQ workers, the real Redis limiter/leases/
-// emitter, and real MongoDB guarded updates (ideally across processes). It is
-// opt-in and NEVER touches production data (writes only to QUEUE_TEST_DB):
+// The mocked suites prove LOGIC only. THIS file exercises real BullMQ workers in
+// SEPARATE OS PROCESSES, the real Redis limiter/leases/pause, and real MongoDB
+// guarded writes. It uses a FAKE provider and only ever writes to an isolated
+// test DB / keyspace. Run:
 //
 //   QUEUE_INTEGRATION=1 REDIS_URL=redis://localhost:6379 \
 //   MONGODB_URI=mongodb://localhost:27017 QUEUE_TEST_DB=gd_queue_it \
 //   node audit/queue/integration/redis-mongo.integration.mjs
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 let pass = 0;
 let fail = 0;
 const ok = (name, cond) => {
   console.log(`${cond ? "PASS" : "FAIL"} - ${name}`);
   cond ? pass++ : fail++;
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const waitFor = async (fn, ms = 20000) => {
+  const start = Date.now();
+  while (Date.now() - start < ms) {
+    if (await fn()) return true;
+    await sleep(150);
+  }
+  return false;
 };
 
 if (process.env.QUEUE_INTEGRATION !== "1") {
@@ -34,30 +43,26 @@ const MONGO_URI = process.env.MONGODB_URI;
 const TEST_DB = process.env.QUEUE_TEST_DB || "gd_queue_it";
 assert.ok(REDIS_URL && MONGO_URI, "REDIS_URL and MONGODB_URI are required");
 
-// Isolated queue namespace so this suite never collides with real work.
 const tag = Math.random().toString(36).slice(2, 8);
+const PREFIX = `itq${tag}`;
 process.env.TRANSLATION_QUEUE = "1";
-process.env.QUEUE_PREFIX = `itq${tag}`;
+process.env.QUEUE_PREFIX = PREFIX;
 process.env.DB_NAME = TEST_DB;
-process.env.QUEUE_GLOBAL_CONCURRENCY = "2";
+process.env.QUEUE_GLOBAL_CONCURRENCY = process.env.QUEUE_GLOBAL_CONCURRENCY || "2";
 process.env.QUEUE_MAX_ATTEMPTS = "2";
+process.env.QUEUE_RESERVED_FOR_TEXT = "1";
 
 const { MongoClient } = await import("mongodb");
 const IORedis = (await import("ioredis")).default;
-const { Queue, Worker } = await import("bullmq");
+const { Queue } = await import("bullmq");
 
-const { getDB: connectTestDB } = await import("../../../src/lib/server/db.js");
 const { createIntent, getIntent, JOB_KIND, INTENT } = await import(
   "../../../src/lib/queue/intents.js"
 );
-const { dispatchOnce } = await import(
+const { dispatchOnce, reconcileDispatched } = await import(
   "../../../src/lib/queue/dispatcher-core.js"
 );
 const { getQueue } = await import("../../../src/lib/queue/queues.js");
-const { startWorker } = await import("../../../src/lib/queue/worker.js");
-const { createLiveService } = await import(
-  "../../../src/lib/server/live.js"
-);
 const { setProviderPause, providerPauseRemainingMs } = await import(
   "../../../src/lib/queue/ratelimit.js"
 );
@@ -65,127 +70,199 @@ const { acquireSessionLease, releaseSessionLease } = await import(
   "../../../src/lib/queue/leases.js"
 );
 
-// NO real provider calls: a deterministic fake injects latency + concurrency
-// tracking. This proves PIPELINE/distributed behaviour, not translation quality.
-let inFlight = 0;
-let maxInFlight = 0;
-const fakeTranslate = async (text) => {
-  inFlight++;
-  maxInFlight = Math.max(maxInFlight, inFlight);
-  await new Promise((r) => setTimeout(r, 60));
-  inFlight--;
-  return `T:${text}`;
-};
-
 const redis = new IORedis(REDIS_URL, { maxRetriesPerRequest: null });
 const client = new MongoClient(MONGO_URI);
-const messages = new Map();
+let cachedDb = null;
 const getDB = async () => {
-  if (messages.has("db")) return messages.get("db");
+  if (cachedDb) return cachedDb;
   await client.connect();
-  const db = client.db(TEST_DB);
-  messages.set("db", db);
-  return db;
+  cachedDb = client.db(TEST_DB);
+  return cachedDb;
 };
 
-const waitFor = async (fn, ms = 15000) => {
-  const start = Date.now();
-  while (Date.now() - start < ms) {
-    if (await fn()) return true;
-    await new Promise((r) => setTimeout(r, 150));
+const childPath = fileURLToPath(new URL("./child-worker.mjs", import.meta.url));
+const children = [];
+const spawnChild = (mode) => {
+  const child = spawn(process.execPath, [childPath], {
+    env: {
+      ...process.env,
+      REDIS_URL,
+      MONGODB_URI: MONGO_URI,
+      DB_NAME: TEST_DB,
+      TRANSLATION_QUEUE: "1",
+      QUEUE_PREFIX: PREFIX,
+      QUEUE_GLOBAL_CONCURRENCY: process.env.QUEUE_GLOBAL_CONCURRENCY,
+      CHILD_MODE: mode,
+      CHILD_TAG: tag,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  child.stdout.on("data", (d) => process.stdout.write(`[child ${child.pid}] ${d}`));
+  child.stderr.on("data", (d) => process.stderr.write(`[child ${child.pid}] ${d}`));
+  children.push(child);
+  return child;
+};
+const waitForReady = (child, ms = 20000) =>
+  new Promise((resolve) => {
+    let done = false;
+    const timer = setTimeout(() => {
+      if (!done) {
+        done = true;
+        resolve(false);
+      }
+    }, ms);
+    child.stdout.on("data", (d) => {
+      if (!done && String(d).includes("CHILD_READY")) {
+        done = true;
+        clearTimeout(timer);
+        resolve(true);
+      }
+    });
+  });
+
+const events = async () => redis.lrange(`${PREFIX}:events`, 0, -1);
+const distinctWorkerPids = async () =>
+  new Set((await events()).map((e) => String(e).split(":")[1])).size;
+const maxConcurrency = async () => {
+  const list = (await events())
+    .map((e) => {
+      const [kind, pid, t] = String(e).split(":");
+      return { kind, pid, t: Number(t) };
+    })
+    .sort((a, b) => a.t - b.t);
+  let cur = 0;
+  let max = 0;
+  for (const e of list) {
+    if (e.kind === "start") {
+      cur += 1;
+      max = Math.max(max, cur);
+    } else {
+      cur -= 1;
+    }
   }
-  return false;
+  return max;
 };
 
-const main = async () => {
-  const db = await getDB();
-  await db.collection("messages").deleteMany({});
-  await db.collection("translation_intents").deleteMany({});
-
-  const queue = await getQueue();
-  const workerA = await startWorker({ getDB, translateText: fakeTranslate, createLiveService });
-  const workerB = await startWorker({ getDB, translateText: fakeTranslate, createLiveService });
-
-  // 1. TEXT end-to-end through real BullMQ workers (fake provider, no external calls).
-  const ids = [];
-  for (let k = 0; k < 6; k++) {
-    const ins = await db.collection("messages").insertOne({
+const insertPendingText = async (db, text = "hello") =>
+  (
+    await db.collection("messages").insertOne({
       textMessage: {
-        originalText: `m${k}`,
+        originalText: text,
         senderLanguage: "en",
         receiverLanguage: "bn",
         translationStatus: "pending",
       },
       createdAt: new Date(),
-    });
-    ids.push(ins.insertedId);
-    await createIntent(db, { kind: JOB_KIND.TEXT, messageId: ins.insertedId, forState: "text" });
+    })
+  ).insertedId;
+
+const main = async () => {
+  const db = await getDB();
+  await db.collection("messages").deleteMany({});
+  await db.collection("translation_intents").deleteMany({});
+  await redis.del(`${PREFIX}:events`);
+
+  const queue = await getQueue();
+
+  // 1. MULTIPLE worker PROCESSES translate a batch (jobs distributed across pids).
+  const w1 = spawnChild("normal");
+  const w2 = spawnChild("normal");
+  ok("I1a two worker processes ready", (await waitForReady(w1)) && (await waitForReady(w2)));
+
+  const ids = [];
+  for (let k = 0; k < 8; k++) {
+    const id = await insertPendingText(db, `m${k}`);
+    ids.push(id);
+    await createIntent(db, { kind: JOB_KIND.TEXT, messageId: id, forState: "text" });
   }
   await dispatchOnce({ db, queue, limit: 50 });
   const allDone = await waitFor(async () => {
     const c = await db.collection("translation_intents").countDocuments({ status: INTENT.DONE });
-    return c >= 6;
+    return c >= 8;
   });
   const docs = await db.collection("messages").find({ _id: { $in: ids } }).toArray();
   ok(
-    "I1 all 6 text messages translated end-to-end",
-    allDone &&
-      docs.length === 6 &&
-      docs.every(
-        (d) =>
-          d.textMessage.translationStatus === "done" &&
-          String(d.textMessage.translatedText).startsWith("T:")
-      )
+    "I1b all 8 translated across worker processes",
+    allDone && docs.length === 8 && docs.every((d) => String(d.textMessage.translatedText).startsWith("T:"))
   );
+  ok("I1c work was spread across >1 process", (await distinctWorkerPids()) >= 2);
+  ok("I1d queue-GLOBAL concurrency respected", (await maxConcurrency()) <= 2);
 
-  // 2. Queue-GLOBAL concurrency is honoured across TWO workers.
-  ok("I2 shared concurrency ceiling respected (<= 2)", maxInFlight <= 2 && maxInFlight >= 1);
-
-  // 3. Duplicate dispatch with the same job ID cannot duplicate work.
-  const dupIns = await db.collection("messages").insertOne({
-    textMessage: {
-      originalText: "dup",
-      senderLanguage: "en",
-      receiverLanguage: "bn",
-      translationStatus: "pending",
-    },
-    createdAt: new Date(),
-  });
-  const dup = await createIntent(db, { kind: JOB_KIND.TEXT, messageId: dupIns.insertedId, forState: "text" });
+  // 2. Duplicate delivery: same job ID twice produces exactly one result.
+  const dupId = await insertPendingText(db, "dup");
+  const dup = await createIntent(db, { kind: JOB_KIND.TEXT, messageId: dupId, forState: "text" });
   await dispatchOnce({ db, queue, limit: 50 });
-  await dispatchOnce({ db, queue, limit: 50 }); // same jobId -> BullMQ dedupes
+  await dispatchOnce({ db, queue, limit: 50 }); // deduped by jobId
   const dupDone = await waitFor(async () => {
-    const intent = await getIntent(db, dup._id);
-    return intent && intent.status === INTENT.DONE;
+    const it = await getIntent(db, dup._id);
+    return it && it.status === INTENT.DONE;
   });
-  const dupDoc = await db.collection("messages").findOne({ _id: dupIns.insertedId });
-  const dupIntents = await db
-    .collection("translation_intents")
-    .countDocuments({ messageId: dupIns.insertedId });
+  const dupDoc = await db.collection("messages").findOne({ _id: dupId });
+  const dupCount = await db.collection("translation_intents").countDocuments({ messageId: dupId });
   ok(
-    "I3 duplicate dispatch produces exactly one result",
-    dupDone && dupIntents === 1 && dupDoc.textMessage.translatedText === "T:dup"
+    "I2 duplicate delivery yields one result",
+    dupDone && dupCount === 1 && dupDoc.textMessage.translatedText === "T:dup"
   );
 
-  // 4. Provider Retry-After pause is extend-only on real Redis.
+  // 3. Enqueue FAILURE (dead Redis) leaves the intent pending; a later pass recovers.
+  const failId = await insertPendingText(db, "fail");
+  const failIntent = await createIntent(db, { kind: JOB_KIND.TEXT, messageId: failId, forState: "text" });
+  const deadRedis = new IORedis("redis://127.0.0.1:6399", {
+    maxRetriesPerRequest: 1,
+    retryStrategy: () => null,
+    lazyConnect: true,
+  });
+  deadRedis.on("error", () => {});
+  const deadQueue = new Queue(process.env.QUEUE_PREFIX || PREFIX, { connection: deadRedis });
+  await dispatchOnce({ db, queue: deadQueue, limit: 5 }).catch(() => {});
+  const stillPending = (await getIntent(db, failIntent._id)).status === INTENT.PENDING;
+  await dispatchOnce({ db, queue, limit: 5 });
+  const recovered = await waitFor(async () => (await getIntent(db, failIntent._id)).status === INTENT.DONE);
+  ok("I3 enqueue failure is recoverable (durable outbox)", stillPending && recovered);
+  await deadQueue.close().catch(() => {});
+  await deadRedis.quit().catch(() => {});
+
+
+  // 4. Session lease EXPIRES (real Redis TTL) and is then re-acquirable.
+  const sessionId = `it-${tag}`;
+  const l1 = await acquireSessionLease(redis, { sessionId, owner: "A", ttlMs: 400 });
+  const busy = await acquireSessionLease(redis, { sessionId, owner: "B", ttlMs: 400 });
+  await sleep(800);
+  const reacquired = await acquireSessionLease(redis, { sessionId, owner: "C", ttlMs: 400 });
+  ok(
+    "I4 lease is exclusive, then expires and is re-acquirable",
+    l1.acquired && busy.acquired === false && reacquired.acquired === true
+  );
+  await releaseSessionLease(redis, { sessionId, owner: "C" });
+
+  // 5. Provider Retry-After pause is extend-only on real Redis.
   await setProviderPause(redis, { retryAfterMs: 3000 });
   const before = await providerPauseRemainingMs(redis);
   const shorter = await setProviderPause(redis, { retryAfterMs: 500 });
-  const after = await providerPauseRemainingMs(redis);
-  ok("I4 real-Redis pause is extend-only", before > 0 && shorter === false && after >= before - 800);
+  const afterPause = await providerPauseRemainingMs(redis);
+  ok("I5 real-Redis pause is extend-only", before > 0 && shorter === false && afterPause >= before - 800);
 
-  // 5. Session lease mutual exclusion on real Redis.
-  const sessionId = `it-${tag}`;
-  const l1 = await acquireSessionLease(redis, { sessionId, owner: "A", ttlMs: 2000 });
-  const l2 = await acquireSessionLease(redis, { sessionId, owner: "B", ttlMs: 2000 });
-  await releaseSessionLease(redis, { sessionId, owner: "A" });
-  ok("I5 real-Redis session lease is exclusive", l1.acquired && l2.acquired === false);
+  // 6. CRASH recovery: a worker dies mid-job; the job is re-delivered and completes.
+  const crashId = await insertPendingText(db, "crash");
+  const crashIntent = await createIntent(db, { kind: JOB_KIND.TEXT, messageId: crashId, forState: "text" });
+  const crashChild = spawnChild("crash");
+  await waitForReady(crashChild);
+  await dispatchOnce({ db, queue, limit: 5 });
+  await new Promise((resolve) => crashChild.on("exit", resolve));
+  // Reconcile stuck intents against the ACTUAL job state (never left dispatched).
+  await reconcileDispatched({ db, queue, stallMs: 0, now: () => new Date(Date.now() + 60000) });
+  const goodChild = spawnChild("normal");
+  await waitForReady(goodChild);
+  const crashDone = await waitFor(
+    async () => (await getIntent(db, crashIntent._id)).status === INTENT.DONE,
+    30000
+  );
+  ok("I6 crashed worker's job recovers and completes", crashDone);
 
   // Cleanup: only the isolated test namespace is touched.
-  await workerA.close();
-  await workerB.close();
+  for (const child of children) child.kill("SIGKILL");
   await queue.close();
-  const keys = await redis.keys(`itq${tag}*`);
+  const keys = await redis.keys(`${PREFIX}*`);
   if (keys.length) await redis.del(keys);
   await db.dropDatabase();
   await client.close();
@@ -197,6 +274,7 @@ const main = async () => {
 
 main().catch((error) => {
   console.error("integration error:", error.message);
+  for (const child of children) child.kill("SIGKILL");
   process.exit(1);
 });
 

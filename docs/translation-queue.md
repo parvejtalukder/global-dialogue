@@ -53,6 +53,19 @@ Key modules (`src/lib/queue/`):
 - Transcript revision and translation revision stay **separate**.
 - On failure the **latest readable translation is preserved** (guarded update).
 
+## Durability of live vs final (explicit)
+
+- **Live snapshots are BEST-EFFORT.** A snapshot is coalesced, may be superseded,
+  and is NOT given an atomic recovery marker; a snapshot lost to a crash, staleness,
+  or coalescing is simply not translated. This is by design — the next snapshot or
+  the finalization covers the text.
+- **Finalization (finalize / retry / correct) is DURABLE.** The retry state
+  transition and its `translationQueue` recovery marker are written in ONE atomic
+  MongoDB update (no gap); finalize/correct write the marker atomically with the
+  terminal transition. Any that is not turned into a durable intent is recovered
+  by reconciliation, and its revision is resolved from the message's authoritative
+  `transcriptRevision`.
+
 ## Reliable persistence → queue handoff (outbox)
 
 1. The message carries a `translationQueue` marker written **atomically** with
@@ -93,9 +106,18 @@ Key modules (`src/lib/queue/`):
   `provider_empty`, `provider_malformed`) fail fast.
 - Provider `Retry-After` is honored (pauses **all** workers) and is **extend-only**
   — a shorter concurrent pause can never shrink a longer one.
-- Finalization gets BullMQ priority 1 (vs live 5, text 10), but a per-pass cap
-  allows at most half of a dispatch batch to be high-priority, so ordinary text is
-  never starved.
+- **Execution-time fairness** (`scheduler.js` + `leases.js`): finalization gets
+  BullMQ priority 1 (vs live 5, text 10) and dispatches are weighted round-robin,
+  BUT the real guarantee is (a) **aging** — a waiting job's precedence rises one
+  step per `QUEUE_AGING_STEP_MS`, so long-waiting text outranks fresh work (a
+  bounded-wait guarantee), and (b) **class-reserved slots** — at least
+  `QUEUE_RESERVED_FOR_TEXT` of `QUEUE_GLOBAL_CONCURRENCY` worker slots are always
+  available to non-high work. The per-pass high-priority cap is only a secondary
+  bound.
+- **Result fencing is atomic with the commit.** A worker sets
+  `translation.executionOwner` before translating; the result
+  `findOneAndUpdate` includes that owner in its filter, so a superseded worker's
+  write fails AT COMMIT — not merely checked before a later write.
 - Current models/providers are unchanged.
 
 ## Multiple application processes
@@ -164,6 +186,12 @@ npm run dispatcher     # = node --env-file=.env scripts/dispatcher.mjs
 # Worker count is NOT unlimited: every provider call is capped by the shared
 # QUEUE_GLOBAL_CONCURRENCY semaphore and QUEUE_RATE_MAX across all workers.
 npm run worker         # = node --env-file=.env scripts/worker.mjs
+
+# Drain / maintenance (rollback safety; see the Rollback section)
+npm run drain -- status   # markers / intents / queue jobs
+npm run drain -- on       # stop admitting NEW work (existing work drains)
+npm run drain -- wait     # block until settled
+npm run drain -- off
 ```
 
 > A bare `npx next dev` will NOT serve Socket.IO — always use `server.mjs`.
@@ -175,7 +203,7 @@ they do NOT prove distributed guarantees.
 
 ```bash
 npm run test:queue              # audit/queue/queue.test.mjs            (22)
-npm run test:queue:hardening    # audit/queue/queue.hardening.test.mjs (28)
+npm run test:queue:hardening    # audit/queue/queue.hardening.test.mjs (42)
 node audit/voice/live.service.test.mjs   # + other audit/voice/*.test.mjs
 ```
 
@@ -189,9 +217,13 @@ rejected.
 
 ### BLOCKED: real Redis + MongoDB integration suite
 
-`audit/queue/integration/redis-mongo.integration.mjs` is the only place that
-exercises real BullMQ workers, the real Redis limiter/leases, and real MongoDB.
-It is **BLOCKED** until infrastructure is available and prints BLOCKED otherwise:
+`audit/queue/integration/redis-mongo.integration.mjs` spawns multiple real worker
+PROCESSES (`child-worker.mjs`) and exercises, against real Redis + MongoDB with a
+fake provider: cross-process work distribution and the shared concurrency
+ceiling; duplicate delivery; enqueue failure against a dead Redis; session-lease
+expiry; extend-only pause; and crash recovery (a worker killed mid-job whose work
+is re-delivered and completed). It is **BLOCKED** until infrastructure exists and
+prints BLOCKED otherwise:
 
 ```bash
 QUEUE_INTEGRATION=1 REDIS_URL=redis://localhost:6379 \
@@ -200,25 +232,33 @@ node audit/queue/integration/redis-mongo.integration.mjs
 ```
 
 It writes ONLY to an isolated test DB/keyspace and uses a fake provider. It has
-NOT been run here; mocked tests do NOT prove distributed behaviour.
+NOT been run here; **a BLOCKED suite is not a passed integration test**, and the
+mocked suites do NOT prove distributed behaviour.
 
-## Rollback
+## Rollback (maintenance + drain)
 
-Reversible, but **drain first**:
+Use the explicit maintenance/drain mechanism — **do not rely on reconcile alone**;
+reconciliation only CREATES intents, it never EXECUTES a translation. Execution
+happens only through the dispatcher -> worker path, which must keep running.
 
-1. Stop admitting new work (or wait for an idle period), then stop the
-   dispatcher so no new jobs are enqueued.
-2. Let workers finish: send `SIGINT`/`SIGTERM` to `npm run worker` — they drain
-   in-flight jobs then exit.
-3. Reconcile residual state: run the dispatcher (or `reconcileDispatched`) until
-   NO intent is left `pending`/`dispatched`.
-4. Only then set `TRANSLATION_QUEUE=0` (and `SOCKET_REDIS=0`) and restart the app.
-   Translation reverts to the existing in-process path; no data migration is
-   needed because messages are stored as before.
+1. `npm run drain -- on` — sets the shared maintenance flag. The app STOPS
+   admitting new queue work (no intent, no provider call; the durable message
+   marker stays `pending` for later reconciliation).
+2. **KEEP the dispatcher and workers running.** They drain work already queued
+   (existing intents keep dispatching and executing).
+3. `npm run drain -- wait` — blocks until settled and reports `markersPending`,
+   `intentsPending`, `intentsDispatched`, and BullMQ
+   `waiting`/`active`/`delayed`. Confirm all are zero.
+4. ONLY THEN stop workers/dispatcher (`SIGINT`/`SIGTERM` drains them), set
+   `TRANSLATION_QUEUE=0` (and `SOCKET_REDIS=0`), and restart the app. Translation
+   reverts to the existing in-process path; no data migration is needed.
 
-Do NOT drop `translation_intents` while any intent is unresolved (`pending`/
-`dispatched`): those messages could be left permanently untranslated and would
-never be redispatched. The collection is additive and safe to keep.
+Notes:
+- Messages accepted during maintenance keep a `pending` marker; after `off`,
+  reconciliation turns them into intents again.
+- Do NOT drop `translation_intents` while any intent is unresolved (`pending`/
+  `dispatched`): those messages could be left permanently untranslated and would
+  never be redispatched. The collection is additive and safe to keep.
 
 ## Retention / cleanup
 

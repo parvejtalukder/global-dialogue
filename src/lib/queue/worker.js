@@ -5,6 +5,7 @@ import { getRedis } from "./redis.js";
 import { processIntent, isDeferral } from "./worker-core.js";
 import { emitToRooms } from "./emitter.js";
 import { getIntent, markDone, markFailed, INTENT } from "./intents.js";
+import { isHighKind } from "./scheduler.js";
 import {
   acquireProviderSlot,
   setProviderPause,
@@ -73,7 +74,7 @@ export async function startWorker({ getDB, translateText, createLiveService }) {
     }
   };
 
-  const depsFor = (db, service, lease) => ({
+  const depsFor = (db, service, lease, owner) => ({
     loadIntent: (id) => getIntent(db, id),
     loadMessage: (intent) =>
       db.collection("messages").findOne({ _id: intent.messageId }),
@@ -114,6 +115,7 @@ export async function startWorker({ getDB, translateText, createLiveService }) {
         status,
         claim: intent.claim,
         errorCode,
+        owner,
       });
       if (updated) {
         await emitToRooms(
@@ -148,12 +150,15 @@ export async function startWorker({ getDB, translateText, createLiveService }) {
     const slot = await acquireGlobalSlot(connection, {
       max: cfg.globalConcurrency,
       leaseMs: cfg.globalSlotLeaseMs,
+      classType: isHighKind(intent.kind) ? "hi" : "lo",
+      reserveHi: cfg.reservedForText,
     });
     if (!slot.acquired) return defer(slot.retryAfterMs);
 
     let lease = null;
     let renewTimer = null;
     const owner = defaultToken();
+    const service = createLiveService({ getDB, translateText, getIO: () => null });
     try {
       if (intent.sessionId) {
         lease = await acquireSessionLease(connection, {
@@ -170,12 +175,14 @@ export async function startWorker({ getDB, translateText, createLiveService }) {
           });
         }, cfg.sessionLeaseRenewMs);
         if (renewTimer.unref) renewTimer.unref();
+        // Establish the execution fence BEFORE translating; the result commit
+        // checks it ATOMICALLY, so a superseded worker cannot write a result.
+        await service.claimExecution({ sessionId: intent.sessionId, owner });
       }
 
-      const service = createLiveService({ getDB, translateText, getIO: () => null });
       return await processIntent({
         intentId: job.data.intentId,
-        deps: depsFor(db, service, lease),
+        deps: depsFor(db, service, lease, owner),
       });
     } catch (error) {
       if (isDeferral(error)) return defer(error.retryAfterMs);
@@ -214,7 +221,7 @@ export async function startWorker({ getDB, translateText, createLiveService }) {
       const intent = await getIntent(db, job.data.intentId);
       if (!intent) return;
       const service = createLiveService({ getDB, translateText, getIO: () => null });
-      const deps = depsFor(db, service, null);
+      const deps = depsFor(db, service, null, null);
       const code = (error && error.code) || "provider_error";
       const isText =
         intent.kind === "TEXT" ||

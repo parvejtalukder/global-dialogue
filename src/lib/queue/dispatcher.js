@@ -10,13 +10,19 @@ export async function runDispatcherOnce({ getDB }) {
   const db = await getDB();
   const { getQueue } = await import("./queues.js");
   const { reconcileIntents } = await import("./reconcile.js");
+  const { isMaintenance } = await import("./maintenance.js");
+  const { getRedis } = await import("./redis.js");
   const queue = await getQueue();
-  // Close the message-save -> intent-create gap before dispatching.
-  const intentsReconciled = await reconcileIntents({
-    db,
-    graceMs: cfg.reconcileGraceMs,
-    limit: cfg.reconcileBatch,
-  });
+  const maintenance = await isMaintenance({ db, redis: await getRedis() });
+  // During maintenance we do NOT create NEW intents (admission stopped); we STILL
+  // dispatch existing pending intents so workers can drain them.
+  const intentsReconciled = maintenance
+    ? { scanned: 0, created: 0, skipped: "maintenance" }
+    : await reconcileIntents({
+        db,
+        graceMs: cfg.reconcileGraceMs,
+        limit: cfg.reconcileBatch,
+      });
   const dispatched = await dispatchOnce({
     db,
     queue,
@@ -24,6 +30,7 @@ export async function runDispatcherOnce({ getDB }) {
     stallMs: cfg.dispatchStallMs,
     retentionCompleted: cfg.retentionCompleted,
     retentionFailed: cfg.retentionFailed,
+    agingStepMs: cfg.agingStepMs,
   });
   return { ...dispatched, intentsReconciled };
 }

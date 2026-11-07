@@ -47,7 +47,7 @@ export async function reconcileIntents({
         kind,
         messageId: m._id,
         sessionId: q.sessionId ?? m.sessionId ?? null,
-        revision: q.revision ?? null,
+        revision: q.revision ?? m.transcriptRevision ?? null,
         claim: q.claim ?? null,
         forState: q.forState ?? (kind === JOB_KIND.TEXT ? "text" : "final"),
       });

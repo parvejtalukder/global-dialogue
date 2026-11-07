@@ -10,13 +10,11 @@ import {
   markPending,
   markDone,
   markFailed,
-  KIND_PRIORITY,
-  JOB_KIND,
   intentsCollection,
 } from "./intents.js";
+import { effectivePriority, weightedOrder, isHighKind, ageOf } from "./scheduler.js";
 
-const HIGH = new Set([JOB_KIND.VOICE_FINAL, JOB_KIND.RETRY]);
-export const isHighPriority = (kind) => HIGH.has(kind);
+export const isHighPriority = isHighKind;
 
 const jobState = async (job) => {
   if (!job || typeof job.getState !== "function") return null;
@@ -34,12 +32,17 @@ export async function dispatchOnce({
   stallMs = 30000,
   retentionCompleted = 200,
   retentionFailed = 500,
+  agingStepMs = 30000,
   now = () => new Date(),
 }) {
   // Reconcile stuck DISPATCHED intents against real job state before dispatching.
   const reconciled = await reconcileDispatched({ db, queue, stallMs, now });
 
-  const batch = await pendingBatch(db, limit, now());
+  // FIFO batch, then WEIGHTED round-robin across classes so no single class can
+  // dominate the order.
+  const nowDate = now();
+  const nowMs = nowDate.getTime();
+  const batch = weightedOrder(await pendingBatch(db, limit, nowDate));
   // Bounded fairness: never enqueue more than half the batch as high-priority,
   // so a flood of finalizations cannot starve ordinary text jobs.
   const highCap = Math.max(1, Math.ceil(limit / 2));
@@ -57,7 +60,10 @@ export async function dispatchOnce({
         { intentId: String(intent._id) },
         {
           jobId: buildJobId(intent._id), // deterministic -> BullMQ dedupes
-          priority: KIND_PRIORITY[intent.kind] ?? 10,
+          // Aging: an older waiting job gains precedence over fresh work.
+          priority: effectivePriority(intent.kind, ageOf(intent, nowMs), {
+            agingStepMs,
+          }),
           removeOnComplete: { count: retentionCompleted },
           removeOnFail: { count: retentionFailed },
         }
