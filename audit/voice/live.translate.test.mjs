@@ -1,0 +1,65 @@
+// Translation-service error classification (MOCKED fetch; no real provider).
+import { translateText } from "../../src/lib/server/translate.js";
+
+let pass = 0;
+let fail = 0;
+const out = [];
+const ok = (n, c) => {
+  out.push(`${c ? "PASS" : "FAIL"} - ${n}`);
+  c ? pass++ : fail++;
+};
+const realFetch = globalThis.fetch;
+const setFetch = (fn) => {
+  globalThis.fetch = fn;
+};
+const jsonResp = (status, body) => ({
+  ok: status >= 200 && status < 300,
+  status,
+  text: async () => JSON.stringify(body),
+  headers: { get: () => null },
+});
+process.env.OPENROUTER_API_KEY = "test-key";
+
+const run = async () => {
+  const args = ["hello world", "en", "bn"];
+  const expectCode = async (label, code) => {
+    try {
+      await translateText(...args);
+      ok(label, false);
+    } catch (e) {
+      ok(label, e.code === code);
+    }
+  };
+
+  setFetch(async () => jsonResp(429, { error: { message: "rate limit" } }));
+  await expectCode("rate limit -> provider_rate_limit", "provider_rate_limit");
+
+  setFetch(async () => {
+    const err = new Error("aborted");
+    err.name = "AbortError";
+    throw err;
+  });
+  await expectCode("timeout -> provider_timeout", "provider_timeout");
+
+  setFetch(async () => jsonResp(200, { choices: [{ message: { content: "" }, finish_reason: "stop" }] }));
+  await expectCode("empty output -> provider_empty", "provider_empty");
+
+  setFetch(async () => jsonResp(200, { choices: [{ message: { content: "partial" }, finish_reason: "length" }] }));
+  await expectCode("truncated output -> provider_truncated", "provider_truncated");
+
+  setFetch(async () => ({ ok: true, status: 200, text: async () => "not json", headers: { get: () => null } }));
+  await expectCode("malformed output -> provider_malformed", "provider_malformed");
+
+  setFetch(async () => {
+    throw new Error("should not fetch for same-language");
+  });
+  const same = await translateText("hi", "en", "en");
+  ok("same-language passthrough (no provider call)", same === "hi");
+
+  globalThis.fetch = realFetch;
+  console.log(out.join("\n"));
+  console.log(`SUMMARY live.translate (mocked): N=${pass + fail} pass=${pass} fail=${fail}`);
+  process.exit(fail === 0 ? 0 : 1);
+};
+
+run();

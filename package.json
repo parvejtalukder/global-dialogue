@@ -1,22 +1,43 @@
 {
-  "name": "global-dialogue",
+  "name": "kki-smart-connects",
   "version": "0.1.0",
   "private": true,
+  "type": "module",
   "scripts": {
-    "dev": "next dev",
+    "dev": "node server.mjs",
     "build": "next build",
-    "start": "next start",
+    "start": "node server.mjs --production",
+    "worker": "node --env-file=.env scripts/worker.mjs",
+    "dispatcher": "node --env-file=.env scripts/dispatcher.mjs",
+    "test:queue": "node audit/queue/queue.test.mjs",
+    "test:queue:hardening": "node audit/queue/queue.hardening.test.mjs",
+    "test:queue:integration": "node audit/queue/integration/redis-mongo.integration.mjs",
     "lint": "eslint"
   },
   "dependencies": {
+    "class-variance-authority": "^0.7.1",
+    "cloudinary": "^2.11.0",
+    "cn": "^0.4.0",
+    "daisyui": "^5.7.47",
+    "firebase": "^12.19.0",
+    "firebase-admin": "^13.10.0",
+    "lucide-react": "^1.52.0",
+    "mongodb": "^7.7.0",
     "next": "16.4.5",
+    "radix-ui": "^1.8.1",
     "react": "19.3.0",
-    "react-dom": "19.3.0"
+    "react-dom": "19.3.0",
+    "react-hot-toast": "^2.6.1",
+    "react-icons": "^5.7.0",
+    "shadcn": "^4.22.0",
+    "socket.io": "^4.8.4",
+    "socket.io-client": "^4.8.4",
+    "tw-animate-css": "^1.4.0"
   },
   "devDependencies": {
-    "@tailwindcss/turbopack": "^4",
+    "@tailwindcss/postcss": "^4.3.3",
     "eslint": "^9",
     "eslint-config-next": "16.4.5",
-    "tailwindcss": "^4"
+    "tailwindcss": "^4.3.3"
   }
 }
