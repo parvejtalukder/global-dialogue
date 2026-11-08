@@ -2,8 +2,7 @@ import Image from 'next/image';
 
 const Loader = () => {
   return (
-    <html>
-    <body className="fixed inset-0 z-[9999] flex min-h-screen flex-col items-center justify-center overflow-hidden bg-[#ffffff] px-4">
+    <div className="fixed inset-0 z-[9999] flex min-h-screen flex-col items-center justify-center overflow-hidden bg-[#ffffff] px-4">
       <div className="relative z-10 flex flex-col items-center">
         <div className="relative mb-8 flex h-28 w-28 items-center justify-center sm:h-32 sm:w-32">
           <div className="absolute inset-0 animate-spin rounded-full border-2 border-transparent border-t-black/60 border-r-black/20" />
@@ -32,8 +31,7 @@ const Loader = () => {
           Connecting people &amp; ideas
         </p>
       </div>
-    </body>
-    </html>
+    </div>
   );
 };
 

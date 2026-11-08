@@ -4,14 +4,16 @@ import { useState } from "react";
 import { Plus, Users } from "lucide-react";
 
 // Permanent Groups section, rendered ABOVE direct conversations.
-const GroupsSection = ({ groups, selectedGroupId, busy, onOpen, onRequestJoin, isSystemAdmin, onCreateGroup }) => {
+const GroupsSection = ({ groups, selectedGroupId, busy, onOpen, onRequestJoin, isSystemAdmin, onCreateGroup, loading, error, onRetry }) => {
   const [showCreate, setShowCreate] = useState(false);
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [rules, setRules] = useState("");
   const [createError, setCreateError] = useState("");
 
-  if ((!groups || groups.length === 0) && !isSystemAdmin) return null;
+  // Render when there are groups, for system admins (create control), OR when a
+  // list error must be surfaced for retry.
+  if ((!groups || groups.length === 0) && !isSystemAdmin && !error) return null;
 
   const submit = async (event) => {
     event.preventDefault();
@@ -45,6 +47,21 @@ const GroupsSection = ({ groups, selectedGroupId, busy, onOpen, onRequestJoin, i
           </button>
         )}
       </div>
+
+      {error && (
+        <div className="mb-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700" role="alert">
+          <p className="font-semibold">Couldn&apos;t load groups</p>
+          <p className="mt-0.5">{error}</p>
+          <button
+            type="button"
+            onClick={onRetry}
+            disabled={loading}
+            className="mt-2 rounded-lg border border-rose-400 px-2.5 py-1 text-[11px] font-semibold text-rose-600 hover:bg-rose-100 disabled:opacity-50"
+          >
+            {loading ? "Retrying…" : "Retry"}
+          </button>
+        </div>
+      )}
 
       {isSystemAdmin && showCreate && (
         <form onSubmit={submit} className="mb-2 space-y-2 rounded-xl border border-amber-200 bg-amber-50 p-3">

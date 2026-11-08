@@ -32,6 +32,9 @@ const ChatSidebar = ({
   onRequestJoinGroup,
   isSystemAdmin,
   onCreateGroup,
+  groupsError,
+  groupsLoading,
+  onRetryGroups,
 }) => {
   const tabClass = (tab) =>
     `flex items-center justify-center gap-2 rounded-lg px-2 py-2.5 text-sm font-semibold transition ${
@@ -113,6 +116,9 @@ const ChatSidebar = ({
           onRequestJoin={onRequestJoinGroup}
           isSystemAdmin={isSystemAdmin}
           onCreateGroup={onCreateGroup}
+          error={groupsError}
+          loading={groupsLoading}
+          onRetry={onRetryGroups}
         />
 
         <p className="mb-3 px-2 text-xs font-semibold uppercase tracking-wider text-slate-400">

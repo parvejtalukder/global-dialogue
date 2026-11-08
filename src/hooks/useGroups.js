@@ -22,6 +22,8 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
   // Authoritative role (from the DB profile); never a client flag.
   const adminUser = isSystemAdmin || dbUser?.role === "admin";
   const [groups, setGroups] = useState([]);
+  const [groupsError, setGroupsError] = useState("");
+  const [groupsLoading, setGroupsLoading] = useState(false);
   const [selected, setSelected] = useState(null);
   const [detail, setDetail] = useState(null);
   const [turns, setTurns] = useState([]);
@@ -45,9 +47,22 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
   const floor = detail?.floor || null;
   const iHoldFloor = floor?.speakerId && floor.speakerId === currentUserId;
 
+  // List/create live under /api/groups (the API uses an OPTIONAL catch-all, so the
+  // base path is handled too). Loading errors are caught here so a failed list
+  // never becomes an unhandled rejection; the UI shows a visible Retry instead.
   const loadGroups = useCallback(async () => {
-    const res = await apiFetch("/groups");
-    setGroups(res.data?.groups ?? res.groups ?? []);
+    setGroupsLoading(true);
+    try {
+      const res = await apiFetch("/groups");
+      setGroups(res.data?.groups ?? res.groups ?? []);
+      setGroupsError("");
+      return { ok: true };
+    } catch (err) {
+      setGroupsError(err?.message || "Could not load groups.");
+      return { ok: false, error: err };
+    } finally {
+      setGroupsLoading(false);
+    }
   }, []);
 
   const refreshDetail = useCallback(async (groupId) => {
@@ -370,6 +385,8 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
 
   return {
     groups,
+    groupsError,
+    groupsLoading,
     selected,
     detail,
     turns,

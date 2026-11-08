@@ -6,7 +6,8 @@ export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
 // Consolidated, server-authorized group API.
-// POST/GET/PATCH/DELETE /api/groups/[...path]
+// POST/GET/PATCH/DELETE /api/groups/[[...path]] — the OPTIONAL catch-all also
+// matches the BASE path /api/groups (path defaults to []).
 // The authenticated actor is ALWAYS resolved from the token; the request body is
 // never trusted for identity, roles, receiver lists, or languages.
 const readBody = async (request) => request.json().catch(() => ({}));

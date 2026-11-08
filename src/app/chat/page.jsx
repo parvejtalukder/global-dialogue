@@ -95,6 +95,9 @@ const Chat = () => {
             onRequestJoinGroup={groups.requestJoin}
             isSystemAdmin={isSystemAdmin}
             onCreateGroup={groups.createGroup}
+            groupsError={groups.groupsError}
+            groupsLoading={groups.groupsLoading}
+            onRetryGroups={groups.loadGroups}
           />
 
           {groups.selected ? (

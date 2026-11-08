@@ -14,7 +14,7 @@
     "test:queue:hardening": "node audit/queue/queue.hardening.test.mjs",
     "test:queue:integration": "node audit/queue/integration/redis-mongo.integration.mjs",
     "test:images": "node audit/images/image.unit.test.mjs && node audit/images/image.form.test.mjs && node audit/images/message-image.service.test.mjs && node audit/images/messages.render.test.mjs",
-    "test:groups": "node audit/groups/groups.auth.test.mjs && node audit/groups/groups.admin.test.mjs && node audit/groups/groups.floor.test.mjs && node audit/groups/groups.i18n.test.mjs && node audit/groups/groups.queue.test.mjs && node audit/groups/groups.limits.test.mjs && node audit/groups/groups.shared-limits.test.mjs && node audit/groups/groups.lease.test.mjs && node audit/groups/groups.races.test.mjs && node audit/groups/groups.regression.test.mjs && node audit/groups/groups.infra.test.mjs",
+    "test:groups": "node audit/groups/groups.auth.test.mjs && node audit/groups/groups.admin.test.mjs && node audit/groups/groups.floor.test.mjs && node audit/groups/groups.i18n.test.mjs && node audit/groups/groups.queue.test.mjs && node audit/groups/groups.limits.test.mjs && node audit/groups/groups.shared-limits.test.mjs && node audit/groups/groups.lease.test.mjs && node audit/groups/groups.races.test.mjs && node audit/groups/groups.regression.test.mjs && node audit/groups/groups.infra.test.mjs && node audit/groups/groups.route.test.mjs",
     "test:groups:integration": "node audit/groups/indexes.integration.test.mjs",
     "indexes:preflight": "node --env-file=.env scripts/verify-indexes.mjs",
     "drain": "node --env-file=.env scripts/drain.mjs",
