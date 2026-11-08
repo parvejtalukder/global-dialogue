@@ -2,7 +2,7 @@ import { ObjectId } from "mongodb";
 import { verifyFirebaseToken } from "@/lib/server/auth";
 import { getDB } from "@/lib/server/db";
 import { ApiError, handleApiError, json } from "@/lib/server/http";
-import { getIO } from "@/lib/server/socket";
+import { getIO, describeDelivery } from "@/lib/server/socket";
 import { startTrace } from "@/lib/server/trace";
 import { translateText } from "@/lib/server/translate";
 import { requestTranslation } from "@/lib/queue/executor";
@@ -205,12 +205,15 @@ export async function POST(request, { params }) {
       receiverId: String(newMessage.receiverId),
     };
 
-    getIO()
+    const emitResult = await getIO()
       ?.to([
         `user:${savedMessage.receiverId}`,
         `user:${savedMessage.senderId}`,
       ])
       .emit("newMessage", savedMessage);
+    // Report the ACTUAL delivery state instead of assuming success. The emit is
+    // AWAITED: the bus facade resolves publisher readiness before publishing.
+    const delivery = describeDelivery(emitResult);
     t.mark("emit_new");
 
     if (textMessage?.translationStatus === "pending") {
@@ -247,6 +250,8 @@ export async function POST(request, { params }) {
           _id: result.insertedId,
           ...newMessage,
         },
+        // Accurate realtime delivery state for THIS send — never assumed.
+        delivery,
       },
       201
     );

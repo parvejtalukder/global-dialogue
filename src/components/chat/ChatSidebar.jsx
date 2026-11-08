@@ -15,6 +15,7 @@ import Link from "next/link";
 
 const ChatSidebar = ({
   mobileChatOpen,
+  listHidden,
   activeTab,
   onTabChange,
   conversationsCount,
@@ -35,6 +36,8 @@ const ChatSidebar = ({
   groupsError,
   groupsLoading,
   onRetryGroups,
+  groupsRequestingIds,
+  groupsRequestError,
 }) => {
   const tabClass = (tab) =>
     `flex items-center justify-center gap-2 rounded-lg px-2 py-2.5 text-sm font-semibold transition ${
@@ -46,7 +49,7 @@ const ChatSidebar = ({
   return (
     <aside
       className={`${
-        mobileChatOpen ? "hidden" : "flex"
+        (listHidden ?? mobileChatOpen) ? "hidden" : "flex"
       } w-full shrink-0 flex-col border-r border-slate-200 bg-white md:flex md:w-80 lg:w-96`}
     >
       <div className="border-b border-slate-100 p-5">
@@ -119,6 +122,8 @@ const ChatSidebar = ({
           error={groupsError}
           loading={groupsLoading}
           onRetry={onRetryGroups}
+          requestingIds={groupsRequestingIds}
+          requestError={groupsRequestError}
         />
 
         <p className="mb-3 px-2 text-xs font-semibold uppercase tracking-wider text-slate-400">

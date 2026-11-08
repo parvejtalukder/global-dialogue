@@ -70,12 +70,26 @@ const main = async () => {
     await svc.startSession({ sender, receiverId, sessionId: "S-D", senderLanguage: "en", receiverLanguage: "bn" });
     await svc.applySnapshot({ senderId: sender._id, sessionId: "S-D", revision: 1, originalText: "a" });
     await svc.applySnapshot({ senderId: sender._id, sessionId: "S-D", revision: 2, originalText: "ab" });
-    await delay(20); // let the coalescer settle -> translation at rev 2
+    await delay(20);
+
+    // EVENT-DRIVEN (RESTORED): a changed snapshot IMMEDIATELY translates the cumulative
+    // transcript through the shared coalescer — one active request per session, newest
+    // revision wins. No interval, no sentence gate.
+    const afterSnapshots = db.collection("messages").docs[0].translation;
+    ok(
+      "D0 a changed snapshot triggers live translation of the cumulative transcript",
+      afterSnapshots.status === "done" && String(afterSnapshots.translatedText || "").endsWith("ab")
+    );
+    ok("D0b the newest revision won (older content was coalesced, not lost)", afterSnapshots.revision === 2);
+
+    // The atomic guard itself is exercised directly: only a NEWER revision may commit.
+    const okNew = await svc.applyTranslation({ sessionId: "S-D", revision: 3, forState: "live", translatedText: "NEW", status: "done" });
     const before = db.collection("messages").docs[0].translation;
-    const applied = await svc.applyTranslation({ sessionId: "S-D", revision: 1, forState: "live", translatedText: "OLD", status: "done" });
+    ok("D1 a newer live translation commits", Boolean(okNew) && before.revision === 3 && before.translatedText === "NEW");
+
+    const applied = await svc.applyTranslation({ sessionId: "S-D", revision: 2, forState: "live", translatedText: "OLD", status: "done" });
     const after = db.collection("messages").docs[0].translation;
-    ok("D1 translation coalesced to newest rev (2)", before.revision === 2);
-    ok("D2 late older translation ignored (no regress)", applied === null && after.revision === 2 && after.translatedText === before.translatedText);
+    ok("D2 late older translation ignored (no regress)", applied === null && after.revision === 3 && after.translatedText === before.translatedText);
   }
 
   // ---- E. finalization terminal + priority ----

@@ -7,9 +7,19 @@ import { translateText } from "@/lib/server/translate";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
+// MUST be a static literal (Next.js validates segment config statically). The
+// final translation is completed WITHIN this invocation, so give it room; raise
+// this literal (or set it in vercel.json `functions`) per plan limits.
+export const maxDuration = 60;
 
 const svc = () => createLiveService({ getDB, translateText, getIO });
-const OK = new Set(["finalizing", "idempotent_final", "idempotent_finalizing"]);
+const OK = new Set([
+  "finalizing",
+  "idempotent_final",
+  "idempotent_finalizing",
+  "cancelled",
+  "cancelled_interim_only",
+]);
 const STATUS = {
   terminal: 409,
   conflict: 409,
@@ -26,11 +36,17 @@ export async function POST(request, { params }) {
     const body = await request.json().catch(() => ({}));
     const revision = Number(body.revision);
     const originalText = typeof body.originalText === "string" ? body.originalText : "";
+    // The unstable hypothesis is sent SEPARATELY so an interim-only recording is
+    // preserved as unconfirmed instead of being reported as "no speech".
+    const provisionalText = typeof body.provisionalText === "string" ? body.provisionalText : "";
     if (!Number.isInteger(revision) || revision < 1) {
       throw new ApiError(400, "Invalid revision.");
     }
     if (originalText.length > LIVE_MAX_TEXT) {
       throw new ApiError(413, "Transcript too long.");
+    }
+    if (provisionalText.length > LIVE_MAX_TEXT) {
+      throw new ApiError(413, "Provisional transcript too long.");
     }
     const sender = await (await getDB())
       .collection("users")
@@ -42,6 +58,10 @@ export async function POST(request, { params }) {
       sessionId,
       revision,
       originalText,
+      provisionalText,
+      // Complete the final translation within THIS request so a serverless
+      // freeze after the response cannot lose it (queue disabled by default).
+      awaitFinal: true,
     });
 
     if (OK.has(res.outcome)) {

@@ -75,7 +75,12 @@ const main = async () => {
     await svc.finalizeSession({ senderId: sender._id, sessionId: "G4", revision: 1, originalText: "" });
     await delay(15);
     const doc = db.collection("messages").docs[0];
-    ok("G4 empty recording -> final, done, no crash", doc.liveState === LIVE_STATE.FINAL && doc.translation.status === "done");
+    // NEW explicit no-speech behavior: an EMPTY recording is CANCELLED (terminal),
+    // never a fake Final and never a provider call.
+    ok(
+      "G4 empty recording -> CANCELLED (terminal), no provider call, no crash",
+      doc.liveState === LIVE_STATE.CANCELLED && doc.translation.status === "idle" && !doc.translation.translatedText
+    );
   }
 
   {

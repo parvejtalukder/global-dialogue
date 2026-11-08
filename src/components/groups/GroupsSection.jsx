@@ -4,7 +4,7 @@ import { useState } from "react";
 import { Plus, Users } from "lucide-react";
 
 // Permanent Groups section, rendered ABOVE direct conversations.
-const GroupsSection = ({ groups, selectedGroupId, busy, onOpen, onRequestJoin, isSystemAdmin, onCreateGroup, loading, error, onRetry }) => {
+const GroupsSection = ({ groups, selectedGroupId, busy, onOpen, onRequestJoin, isSystemAdmin, onCreateGroup, loading, error, onRetry, requestingIds = [], requestError = "" }) => {
   const [showCreate, setShowCreate] = useState(false);
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
@@ -63,6 +63,12 @@ const GroupsSection = ({ groups, selectedGroupId, busy, onOpen, onRequestJoin, i
         </div>
       )}
 
+      {requestError && (
+        <div className="mb-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700" role="alert">
+          {requestError}
+        </div>
+      )}
+
       {isSystemAdmin && showCreate && (
         <form onSubmit={submit} className="mb-2 space-y-2 rounded-xl border border-amber-200 bg-amber-50 p-3">
           <input
@@ -105,6 +111,7 @@ const GroupsSection = ({ groups, selectedGroupId, busy, onOpen, onRequestJoin, i
           const rejected = group.joinRequestStatus === "rejected";
           const isSelected = selectedGroupId === group._id;
           const canOpen = Boolean(group.membership) || isSystemAdmin;
+          const requesting = requestingIds.includes(group._id);
           return (
             <div
               key={group._id}
@@ -137,11 +144,11 @@ const GroupsSection = ({ groups, selectedGroupId, busy, onOpen, onRequestJoin, i
               ) : (
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={busy || requesting}
                   onClick={() => onRequestJoin(group)}
                   className="rounded-lg border border-amber-500 px-2.5 py-1 text-xs font-semibold text-amber-600 hover:bg-amber-50 disabled:opacity-50"
                 >
-                  {rejected ? "Re-request" : "Request"}
+                  {requesting ? "Requesting…" : rejected ? "Re-request" : "Request"}
                 </button>
               )}
             </div>

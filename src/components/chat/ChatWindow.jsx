@@ -23,6 +23,8 @@ const ChatWindow = ({
   onDismissError,
   onExploreMembers,
   onRequestLanguageSetup,
+  connectionStatus,
+  recovered,
 }) => {
   return (
     <section
@@ -34,7 +36,12 @@ const ChatWindow = ({
         <EmptyChat onExploreMembers={onExploreMembers} />
       ) : (
         <>
-          <ChatHeader person={selectedUser} onBack={onBack} />
+          <ChatHeader
+            person={selectedUser}
+            onBack={onBack}
+            connectionStatus={connectionStatus}
+            recovered={recovered}
+          />
 
           <MessageList
             messages={messages}

@@ -29,7 +29,9 @@ const cmp = (a, b) => {
 const matchCond = (actual, cond) => {
   if (cond && typeof cond === "object" && !(cond instanceof Date) && !isId(cond) && !Array.isArray(cond)) {
     for (const [op, val] of Object.entries(cond)) {
-      if (op === "$lt" && !(cmp(actual, val) < 0)) return false;
+      if (op === "$exists") {
+        if (Boolean(val) !== (actual !== undefined)) return false;
+      } else if (op === "$lt" && !(cmp(actual, val) < 0)) return false;
       else if (op === "$lte" && !(cmp(actual, val) <= 0)) return false;
       else if (op === "$gt" && !(cmp(actual, val) > 0)) return false;
       else if (op === "$gte" && !(cmp(actual, val) >= 0)) return false;
@@ -43,7 +45,9 @@ const matchCond = (actual, cond) => {
   return eq(actual, cond);
 };
 const matches = (doc, filter) =>
-  Object.entries(filter).every(([k, v]) => matchCond(getPath(doc, k), v));
+  Object.entries(filter).every(([k, v]) =>
+    k === "$or" ? v.some((sub) => matches(doc, sub)) : matchCond(getPath(doc, k), v)
+  );
 const applyUpdate = (doc, update, isInsert) => {
   if (isInsert && update.$setOnInsert) {
     for (const [k, v] of Object.entries(update.$setOnInsert)) setPath(doc, k, v);

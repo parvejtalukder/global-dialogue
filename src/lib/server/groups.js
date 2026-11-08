@@ -7,6 +7,7 @@
 import { ObjectId } from "mongodb";
 import { ApiError } from "./http.js";
 import { queueEnabled, requestTranslation } from "../queue/executor.js";
+import { getRealtimeBus } from "../realtime/bus.js";
 import {
   isSystemAdmin,
   privilegeRank,
@@ -114,9 +115,21 @@ export const createGroupService = ({
     if (!isSystemAdmin(actor)) throw new ApiError(403, "System administrator only.");
   };
 
+  // ---- centralized ID normalization + authoritative membership lookup ----
+  // Every membership lookup MUST normalize both ids: a STRING groupId (as it
+  // arrives from the URL) never matches an ObjectId field in real MongoDB. That
+  // mismatch is why a member saw "you are not a member of this group" on Raise
+  // hand while the group header (which looked up by the ObjectId `group._id`)
+  // correctly said they were a member.
+  const toObjectId = (value) => (value instanceof ObjectId ? value : oid(value));
+
   const getMembership = async (groupId, userId) => {
     const members = await col("group_members");
-    return members.findOne({ groupId, userId, status: "active" });
+    return members.findOne({
+      groupId: toObjectId(groupId),
+      userId: toObjectId(userId),
+      status: "active",
+    });
   };
 
   const requireMembership = async (groupId, actor) => {
@@ -132,6 +145,39 @@ export const createGroupService = ({
       throw new ApiError(403, "Group administrator only.");
     }
     return membership;
+  };
+
+  // Read/management access: an ACTIVE member OR a system admin. A system admin may
+  // VIEW/MANAGE every group WITHOUT joining. This NEVER grants membership, speaking
+  // permission, or an open microphone (those still require active membership), and
+  // ordinary nonmembers remain blocked.
+  const requireGroupAccess = async (groupId, actor) => {
+    const membership = await getMembership(groupId, actor._id);
+    if (membership) return membership;
+    if (isSystemAdmin(actor)) return null;
+    throw new ApiError(403, "You are not a member of this group.");
+  };
+
+  // PARTICIPATION policy — used by hands, speaking eligibility, recording,
+  // updates, heartbeat and finalization: an ACTIVE member OR an authoritative
+  // system admin (`users.role === "admin"`) may participate. An admin participates
+  // WITHOUT a membership document, but this grants NO membership, NO speaking
+  // permission and NO microphone — the single speaking floor and the explicit
+  // "start" action still apply. Membership-ONLY actions (e.g. Leave) keep using
+  // requireMembership().
+  const requireParticipation = async (groupId, actor) => {
+    const membership = await getMembership(groupId, actor._id);
+    if (membership) return membership;
+    if (isSystemAdmin(actor)) return null;
+    throw new ApiError(403, "You are not a member of this group.");
+  };
+
+  // Same policy for a TARGET user id (floor grant/transfer): an active member OR a
+  // system admin may hold the floor.
+  const isParticipant = async (groupId, userId) => {
+    if (await getMembership(groupId, userId)) return true;
+    const user = await (await col("users")).findOne({ _id: toObjectId(userId) });
+    return isSystemAdmin(user);
   };
 
   // ---- groups ----
@@ -239,6 +285,10 @@ export const createGroupService = ({
     // Active connections stop receiving group events immediately (works across
     // instances with the Redis adapter, per-instance otherwise).
     io?.in(`user:${userId}`)?.socketsLeave(`group:${groupId}`);
+    // Vercel/raw-WebSocket path: tell EVERY instance to drop the user from the
+    // group room too (Redis bus when configured; in-process otherwise).
+    const bus = getRealtimeBus?.();
+    if (bus?.publishRevoke) void bus.publishRevoke(String(userId), `group:${groupId}`);
   };
 
   const releaseFloorIfSpeaker = async (groupId, userId, reason) => {
@@ -416,7 +466,7 @@ export const createGroupService = ({
   }
 
   async function listMembers({ actor, groupId }) {
-    await requireMembership(groupId, actor);
+    await requireGroupAccess(groupId, actor);
     const { members } = await getGroup({ actor, groupId });
     return members;
   }
@@ -425,7 +475,7 @@ export const createGroupService = ({
   // ---- raise / lower hand ----
   async function raiseHand({ actor, groupId }) {
     const gid = oid(groupId);
-    await requireMembership(groupId, actor);
+    await requireParticipation(groupId, actor);
     enforceLimit("hand", actor, groupId);
     const group = await (await col("groups")).findOne({ _id: gid });
     if (group?.floor?.speakerId && String(group.floor.speakerId) === String(actor._id)) {
@@ -451,7 +501,7 @@ export const createGroupService = ({
 
   async function lowerHand({ actor, groupId }) {
     const gid = oid(groupId);
-    await requireMembership(groupId, actor);
+    await requireParticipation(groupId, actor);
     enforceLimit("hand", actor, groupId);
     await (await col("group_hands")).deleteOne({ groupId: gid, userId: actor._id });
     emit(`group:${groupId}`, "groupHands", { groupId: String(groupId) });
@@ -459,7 +509,7 @@ export const createGroupService = ({
   }
 
   async function listHands({ actor, groupId }) {
-    await requireMembership(groupId, actor);
+    await requireParticipation(groupId, actor);
     const { hands } = await getGroup({ actor, groupId });
     return hands;
   }
@@ -504,7 +554,7 @@ export const createGroupService = ({
     enforceLimit("floor", actor, groupId);
     const gid = oid(groupId);
     const targetId = oid(userId);
-    if (!(await getMembership(gid, targetId))) throw new ApiError(404, "Member not found.");
+    if (!(await isParticipant(gid, targetId))) throw new ApiError(404, "Participant not found.");
     const turnId = await nextTurnId(groupId);
     const ts = now();
     // Atomic: only one floor at a time. No other member's mic is activated —
@@ -530,7 +580,7 @@ export const createGroupService = ({
     );
     if (!updated) throw new ApiError(409, "Someone already has the floor.");
     // Race recheck: the member could be removed between the check and the grant.
-    if (!(await getMembership(gid, targetId))) {
+    if (!(await isParticipant(gid, targetId))) {
       await releaseFloorIfSpeaker(gid, targetId, "removed");
       throw new ApiError(409, "That member is no longer in the group.");
     }
@@ -568,7 +618,7 @@ export const createGroupService = ({
     enforceLimit("floor", actor, groupId);
     const gid = oid(groupId);
     const targetId = oid(toUserId);
-    if (!(await getMembership(gid, targetId))) throw new ApiError(404, "Member not found.");
+    if (!(await isParticipant(gid, targetId))) throw new ApiError(404, "Participant not found.");
     const current = await (await col("groups")).findOne({ _id: gid });
     const previousSpeaker = current?.floor?.speakerId ?? null;
     const newTurnId = await nextTurnId(groupId);
@@ -594,7 +644,7 @@ export const createGroupService = ({
     );
     if (!updated) throw new ApiError(409, "That turn is no longer active.");
     // Race recheck: the target could be removed mid-transfer.
-    if (!(await getMembership(gid, targetId))) {
+    if (!(await isParticipant(gid, targetId))) {
       await releaseFloorIfSpeaker(gid, targetId, "removed");
       throw new ApiError(409, "That member is no longer in the group.");
     }
@@ -745,7 +795,7 @@ export const createGroupService = ({
 
   // ---- speaking turn lifecycle (server-authoritative) ----
   async function startRecording({ actor, groupId, turnId, sessionId }) {
-    await requireMembership(groupId, actor);
+    await requireParticipation(groupId, actor);
     const gid = oid(groupId);
     const groups = await col("groups");
     const group = await groups.findOne({ _id: gid });
@@ -804,7 +854,7 @@ export const createGroupService = ({
   // brief silence is never mistaken for a disconnect. It renews ONLY the current
   // authorized turn/session; revoked/removed/transferred members get 403.
   async function heartbeat({ actor, groupId, turnId, sessionId }) {
-    await requireMembership(groupId, actor);
+    await requireParticipation(groupId, actor);
     const gid = oid(groupId);
     const ts = now();
     const leaseExpiresAt = new Date(ts.getTime() + GROUP_HEARTBEAT_MS);
@@ -829,7 +879,7 @@ export const createGroupService = ({
   }
 
   async function snapshot({ actor, groupId, turnId, sessionId, revision, originalText }) {
-    await requireMembership(groupId, actor);
+    await requireParticipation(groupId, actor);
     enforceLimit("update", actor, groupId);
     const gid = oid(groupId);
     const text = String(originalText || "").slice(0, MAX_TRANSCRIPT);
@@ -881,7 +931,7 @@ export const createGroupService = ({
 
 
   async function finalizeTurn({ actor, groupId, turnId, sessionId, revision, originalText }) {
-    await requireMembership(groupId, actor);
+    await requireParticipation(groupId, actor);
     enforceLimit("update", actor, groupId);
     const gid = oid(groupId);
     const groups = await col("groups");
@@ -943,7 +993,7 @@ export const createGroupService = ({
 
   // ---- history ----
   async function listTurns({ actor, groupId, limit = 50 }) {
-    await requireMembership(groupId, actor);
+    await requireGroupAccess(groupId, actor);
     const gid = oid(groupId);
     const turns = await col("group_turns");
     const all = await turns.find({ groupId: gid }).sort({ turnId: 1 }).toArray();
@@ -951,10 +1001,64 @@ export const createGroupService = ({
     return capped.map(publicTurn);
   }
 
+  // Bounded CATCH-UP for a (re)connected client.
+  //
+  // A turn's CONTENT can change without its turnId increasing (live snapshots and
+  // final translations update the same turn), so the cursor is (updatedAt, _id):
+  // strictly monotonic, page-safe, and it recovers BOTH newly created turns and
+  // updates to already-known ones. `sinceTurnId` remains supported as a legacy
+  // fallback. Same authorization as history; never unbounded.
+  async function listTurnsSince({
+    actor,
+    groupId,
+    sinceUpdatedAt = null,
+    sinceId = null,
+    sinceTurnId = 0,
+    limit = 50,
+  }) {
+    await requireGroupAccess(groupId, actor);
+    const gid = oid(groupId);
+    const n = Math.max(1, Math.min(Number(limit) || 50, 100));
+    const sinceTs = sinceUpdatedAt ? new Date(sinceUpdatedAt) : null;
+    const sinceOid = sinceId ? oid(sinceId) : null;
+    const legacyTurnId = Number(sinceTurnId) || 0;
+
+    const turns = await col("group_turns");
+    const all = await turns.find({ groupId: gid }).sort({ turnId: 1 }).toArray();
+
+    const ts = (turn) => (turn.updatedAt ? new Date(turn.updatedAt).getTime() : 0);
+    const inCursor = (turn) => {
+      if (!sinceTs) {
+        // Legacy/initial: everything newer than the last known turnId.
+        return (turn.turnId ?? 0) > legacyTurnId;
+      }
+      const ut = turn.updatedAt ? new Date(turn.updatedAt) : null;
+      if (!ut) return false;
+      if (ut.getTime() > sinceTs.getTime()) return true;
+      // Tie-breaker on _id so a page boundary never loses an update.
+      if (ut.getTime() === sinceTs.getTime() && sinceOid) {
+        return String(turn._id) > String(sinceOid);
+      }
+      return false;
+    };
+
+    const changed = all.filter(inCursor).sort((a, b) => {
+      const d = ts(a) - ts(b);
+      return d !== 0 ? d : String(a._id).localeCompare(String(b._id));
+    });
+    const page = changed.slice(0, n);
+    const last = page[page.length - 1];
+    return {
+      turns: page.map(publicTurn),
+      nextCursor: last ? { updatedAt: last.updatedAt ?? null, id: String(last._id) } : null,
+      hasMore: changed.length > page.length,
+    };
+  }
+
   // Bounded, deduplicated generation of a newly-needed HISTORY language. Never
   // translates unbounded history automatically.
   async function generateHistoryLanguage({ actor, groupId, language, limit = 20 }) {
-    await requireMembership(groupId, actor);
+    await requireGroupAccess(groupId, actor);
     enforceLimit("history", actor, groupId);
     const gid = oid(groupId);
     const lang = String(language || "").trim().toLowerCase();
@@ -1011,6 +1115,7 @@ export const createGroupService = ({
     heartbeat,
     recoverStale,
     listTurns,
+    listTurnsSince,
     generateHistoryLanguage,
     activeMemberLanguages,
   };

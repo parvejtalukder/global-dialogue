@@ -21,9 +21,15 @@ export const LIVE_STATE = {
   FINAL: "final",
   INTERRUPTED: "interrupted",
   FAILED: "failed",
+  // Explicit NO-SPEECH outcome: the recording produced no usable text, so NO
+  // provider call is made and the bubble is never a fake "Listening…" state.
+  CANCELLED: "cancelled",
 };
 
 export const LIVE_MAX_TEXT = 4000; // bounds transcript size
+// Provisional (unstable) preview is a SHORT hypothesis for the uncommitted tail:
+// bounded so a single provider call can never be dominated by a growing draft.
+export const PREVIEW_MAX_TEXT = 400;
 
 // Server-side translation coalescing: at most ONE active translation per session
 // per server process. Live tasks coalesce to the newest snapshot; a final task
@@ -48,6 +54,14 @@ export const publicLiveMessage = (doc) => ({
   transcriptRevision: doc.transcriptRevision,
   transcript: doc.transcript,
   translation: doc.translation,
+  // Progressive per-sentence segments (ordered). Merge is version-aware on the
+  // client; only the server writes them.
+  segments: Array.isArray(doc.segments) ? doc.segments : [],
+  // PROVISIONAL live preview: ONE replaceable slot (never an array), so successive
+  // unstable hypotheses replace the provisional portion instead of appending.
+  preview: doc.preview || null,
+  cancelledReason: doc.cancelledReason || null,
+  serverVersion: Number(doc.serverVersion) || 0,
   createdAt: doc.createdAt,
   updatedAt: doc.updatedAt,
 });
@@ -112,6 +126,11 @@ export const createLiveService = ({ getDB, translateText, getIO, now = () => new
             status: "idle",
             attempt: 0,
           },
+          // Progressive per-sentence translation state.
+          segments: [],
+          // Provisional live-preview slot (single, replaceable).
+          preview: null,
+          serverVersion: 0,
           createdAt: ts,
           updatedAt: ts,
         },
@@ -122,9 +141,26 @@ export const createLiveService = ({ getDB, translateText, getIO, now = () => new
     return doc;
   }
 
-  async function applySnapshot({ senderId, sessionId, revision, originalText }) {
+  // EVENT-DRIVEN CUMULATIVE SNAPSHOT (the ONE P2P live translation pipeline).
+  //
+  // The client submits a CHANGED cumulative transcript immediately (no interval, no
+  // debounce, no sentence gate). `originalText` is CONFIRMED recognition only; an
+  // unstable hypothesis travels separately as `provisionalText` so it can never be
+  // mistaken for confirmed speech. The cumulative text is then translated through the
+  // shared coalescer (`forState:"live"`, newest revision wins, one active request per
+  // session) — the same scheduling path used by finalization, so overlapping content is
+  // never translated independently by two pipelines.
+  async function applySnapshot({ senderId, sessionId, revision, originalText, provisionalText = "" }) {
     const col = await messages();
     const ts = now();
+    const hypothesis = String(provisionalText || "").trim();
+    const set = {
+      "transcript.originalText": originalText,
+      "transcript.revision": revision,
+      "transcript.provisionalText": hypothesis,
+      transcriptRevision: revision,
+      updatedAt: ts,
+    };
 
     const updated = await col.findOneAndUpdate(
       {
@@ -133,25 +169,23 @@ export const createLiveService = ({ getDB, translateText, getIO, now = () => new
         liveState: LIVE_STATE.LIVE,
         transcriptRevision: { $lt: revision },
       },
-      {
-        $set: {
-          "transcript.originalText": originalText,
-          "transcript.revision": revision,
-          transcriptRevision: revision,
-          updatedAt: ts,
-        },
-      },
+      { $set: set },
       { returnDocument: "after" }
     );
 
     if (updated) {
       emit(updated);
+      // Translate the newest cumulative transcript (confirmed + current hypothesis).
+      // Latest-only coalescing is correct HERE because the content is cumulative: the
+      // newest revision strictly contains everything earlier, so no words are lost.
+      const combinedText = [originalText, hypothesis].filter(Boolean).join(" ").trim();
       scheduleTranslation(sessionId, {
         revision,
-        text: originalText,
+        text: combinedText,
         forState: "live",
-        senderLanguage: updated.transcript.senderLanguage,
-        receiverLanguage: updated.transcript.receiverLanguage,
+        provisional: Boolean(hypothesis),
+        senderLanguage: updated.transcript && updated.transcript.senderLanguage,
+        receiverLanguage: updated.transcript && updated.transcript.receiverLanguage,
       });
       return { outcome: "accepted", doc: updated };
     }
@@ -170,6 +204,185 @@ export const createLiveService = ({ getDB, translateText, getIO, now = () => new
     return { outcome: "stale", doc };
   }
 
+  // ---- PROGRESSIVE per-sentence translation ----
+  //
+  // Each committed sentence/segment is translated ON ITS OWN (with bounded prior
+  // context), so sentence 1 can reach the receiver while the sender is still
+  // speaking sentence 2. Segments are addressed by index, claimed idempotently by
+  // `revision`, and committed behind a guard that can never overwrite a finalized
+  // session or a newer attempt.
+  // PROVISIONAL LIVE PREVIEW: a bounded, replaceable translation of the UNCOMMITTED
+  // tail, so the receiver sees text WHILE the sender is still speaking — even on
+  // engines that delay `isFinal`. It is never presented as confirmed recognition:
+  // it lives in its own slot (`preview`), is labelled as changeable, and a FINAL or
+  // a committed segment always supersedes it.
+  //
+  // One active preview per session with only the newest pending hypothesis is
+  // enforced by (a) this monotonic `provisionalRevision` guard and (b) the shared
+  // server-side coalescer, which keeps only the newest queued preview.
+  async function applyPreview({ senderId, sessionId, revision, provisionalText, context }) {
+    const col = await messages();
+    const clean = String(provisionalText || "").trim().slice(0, PREVIEW_MAX_TEXT);
+    if (!clean) return { outcome: "empty" };
+    const rev = Number(revision);
+    if (!Number.isInteger(rev) || rev < 1) return { outcome: "bad_revision" };
+
+    const ts = now();
+    const updated = await col.findOneAndUpdate(
+      {
+        sessionId,
+        senderId,
+        liveState: LIVE_STATE.LIVE,
+        // ATOMIC obsolescence guard: only a STRICTLY NEWER hypothesis may replace the
+        // stored one, so an out-of-order/obsolete result can never regress the preview.
+        $or: [
+          { "preview.provisionalRevision": { $exists: false } },
+          { "preview.provisionalRevision": { $lt: rev } },
+        ],
+      },
+      {
+        $set: {
+          "preview.sourceText": clean,
+          "preview.provisionalRevision": rev,
+          "preview.status": "pending",
+          "preview.errorCode": null,
+          updatedAt: ts,
+        },
+        $inc: { serverVersion: 1 },
+      },
+      { returnDocument: "after" }
+    );
+
+    if (!updated) {
+      const doc = await col.findOne({ sessionId });
+      if (!doc) return { outcome: "not_found" };
+      if (String(doc.senderId) !== String(senderId)) return { outcome: "forbidden" };
+      if (doc.liveState !== LIVE_STATE.LIVE) return { outcome: "not_live", state: doc.liveState, doc };
+      return { outcome: "stale", doc };
+    }
+    emit(updated);
+
+    // ONE coordinated scheduling path: provisional translation goes through the same
+    // coalescer as segments and finalization (never a second provider pipeline).
+    scheduleTranslation(sessionId, {
+      forState: "preview",
+      revision: rev,
+      text: clean,
+      context,
+      senderLanguage: updated.transcript && updated.transcript.senderLanguage,
+      receiverLanguage: updated.transcript && updated.transcript.receiverLanguage,
+    });
+    return { outcome: "accepted", doc: updated };
+  }
+
+  // Atomic commit of ONE translated segment. Never settles once the session left the
+  // LIVE state (Final always wins) and never duplicates a (index, revision) delivery.
+  // Committing a sentence also CLEARS the provisional preview, because the committed
+  // text now covers the overlapping provisional tail (no duplicated words).
+  async function commitSegment({ sessionId, index, revision, status, translatedText, errorCode }) {
+    const col = await messages();
+    const committed = await col.findOneAndUpdate(
+      {
+        sessionId,
+        liveState: LIVE_STATE.LIVE,
+        [`segments.${index}.revision`]: revision,
+        [`segments.${index}.status`]: "pending",
+      },
+      {
+        $set: {
+          [`segments.${index}.status`]: status,
+          [`segments.${index}.translatedText`]: translatedText,
+          [`segments.${index}.translatedRevision`]: revision,
+          [`segments.${index}.errorCode`]: errorCode,
+          [`segments.${index}.settledAt`]: now(),
+          preview: null,
+          updatedAt: now(),
+        },
+        $inc: { serverVersion: 1 },
+      },
+      { returnDocument: "after" }
+    );
+    if (committed) emit(committed);
+    return committed;
+  }
+
+  async function applySegment({ senderId, sessionId, index, text, revision, context }) {
+    const col = await messages();
+    const clean = String(text || "").trim().slice(0, LIVE_MAX_TEXT);
+    if (!clean) return { outcome: "empty" };
+    const i = Number(index);
+    if (!Number.isInteger(i) || i < 0 || i > 999) return { outcome: "bad_index" };
+
+    const ts = now();
+    const claimed = await col.findOneAndUpdate(
+      {
+        sessionId,
+        senderId,
+        liveState: LIVE_STATE.LIVE,
+        [`segments.${i}.revision`]: { $ne: revision },
+      },
+      {
+        $set: {
+          [`segments.${i}.index`]: i,
+          [`segments.${i}.originalText`]: clean,
+          [`segments.${i}.revision`]: revision,
+          [`segments.${i}.status`]: "pending",
+          [`segments.${i}.errorCode`]: null,
+          updatedAt: ts,
+        },
+        $inc: { serverVersion: 1 },
+      },
+      { returnDocument: "after" }
+    );
+
+    if (!claimed) {
+      const doc = await col.findOne({ sessionId });
+      if (!doc) return { outcome: "not_found" };
+      if (String(doc.senderId) !== String(senderId)) return { outcome: "forbidden" };
+      if (doc.liveState !== LIVE_STATE.LIVE) {
+        return { outcome: "not_live", state: doc.liveState, doc };
+      }
+      // Same index + same revision already claimed => duplicate delivery, no-op.
+      return { outcome: "idempotent", doc };
+    }
+    emit(claimed);
+
+    // Translate ONLY this segment through the CONFIGURED execution path. In queue
+    // mode we must NOT call the provider directly (that would bypass the shared
+    // global provider limits): we enqueue a durable intent and leave the segment
+    // pending for the worker.
+    if (queueConfig().enabled) {
+      void enqueueLiveIntent(sessionId, {
+        revision,
+        text: clean,
+        forState: "live",
+        claim: null,
+      });
+      return { outcome: "queued", doc: claimed };
+    }
+
+    // DIRECT mode: route the segment through the SHARED coalescer, so provisional
+    // previews, committed segments and the FINAL translation are never independent
+    // provider pipelines (one active translation per session). Each segment carries
+    // its own deferred result, so a segment can never be coalesced away.
+    let resolveOutcome = null;
+    const settled = new Promise((resolve) => {
+      resolveOutcome = resolve;
+    });
+    scheduleTranslation(sessionId, {
+      forState: "segment",
+      revision,
+      index: i,
+      text: clean,
+      context,
+      senderLanguage: claimed.transcript && claimed.transcript.senderLanguage,
+      receiverLanguage: claimed.transcript && claimed.transcript.receiverLanguage,
+      resolve: resolveOutcome,
+    });
+    const res = await settled;
+    return res || { outcome: "superseded", doc: claimed };
+  }
+
   async function applyTranslation({
     sessionId,
     revision,
@@ -179,12 +392,35 @@ export const createLiveService = ({ getDB, translateText, getIO, now = () => new
     claim,
     errorCode,
     owner,
+    provisional = false,
   }) {
     const col = await messages();
     const ts = now();
     // Ownership is part of the ATOMIC commit filter, so a superseded worker's
     // result can never be written once a newer worker has claimed execution.
     const ownerFilter = owner ? { "translation.executionOwner": owner } : {};
+    if (forState === "preview") {
+      // Provisional result: committed ONLY while still live AND only if it still
+      // answers the NEWEST hypothesis — an obsolete/slow preview is dropped atomically
+      // rather than overwriting a newer one. It NEVER touches `translation.*`, so a
+      // provisional result can never masquerade as a confirmed translation.
+      const done = status === "done";
+      const set = {
+        "preview.translatedRevision": revision,
+        "preview.status": done ? "done" : "failed",
+        "preview.at": ts,
+        updatedAt: ts,
+      };
+      if (done) set["preview.translatedText"] = translatedText;
+      else set["preview.errorCode"] = errorCode || "unknown";
+      const previewed = await col.findOneAndUpdate(
+        { sessionId, liveState: LIVE_STATE.LIVE, "preview.provisionalRevision": revision },
+        { $set: set, $inc: { serverVersion: 1 } },
+        { returnDocument: "after" }
+      );
+      if (previewed) emit(previewed);
+      return previewed;
+    }
     let updated;
     if (forState === "final") {
       const set = {
@@ -205,11 +441,11 @@ export const createLiveService = ({ getDB, translateText, getIO, now = () => new
       // Only the attempt that still holds the claim AND ownership may finalize.
       updated = await col.findOneAndUpdate(
         { sessionId, liveState: LIVE_STATE.FINALIZING, "translation.claim": claim, ...ownerFilter },
-        { $set: set },
+        { $set: set, $inc: { serverVersion: 1 } },
         { returnDocument: "after" }
       );
     } else {
-      const set = { "translation.forState": "live", updatedAt: ts };
+      const set = { "translation.forState": "live", "translation.provisional": provisional, updatedAt: ts };
       if (status === "done") {
         set["translation.translatedText"] = translatedText;
         set["translation.revision"] = revision;
@@ -223,7 +459,7 @@ export const createLiveService = ({ getDB, translateText, getIO, now = () => new
       // and (when fencing is on) still owned by this execution.
       updated = await col.findOneAndUpdate(
         { sessionId, liveState: LIVE_STATE.LIVE, "translation.revision": { $lt: revision }, ...ownerFilter },
-        { $set: set },
+        { $set: set, $inc: { serverVersion: 1 } },
         { returnDocument: "after" }
       );
     }
@@ -243,10 +479,87 @@ export const createLiveService = ({ getDB, translateText, getIO, now = () => new
     );
   }
 
-  async function finalizeSession({ senderId, sessionId, revision, originalText }) {
+  async function finalizeSession({
+    senderId,
+    sessionId,
+    revision,
+    originalText,
+    provisionalText = "",
+    awaitFinal = false,
+  }) {
     const col = await messages();
     const ts = now();
     const claim = claimId();
+    const incomingHypothesis = String(provisionalText || "").trim();
+
+    // NO-SPEECH / EMPTY recording: never call the provider and never leave a bubble in a
+    // fake live state. This is an explicit, terminal CANCELLED state — but INTERIM-ONLY
+    // speech must NOT be reported as "no speech": the unstable hypothesis is preserved as
+    // UNCONFIRMED while the already-translated live text stays readable.
+    if (!String(originalText || "").trim()) {
+      const scope = {
+        sessionId,
+        senderId,
+        liveState: { $in: [LIVE_STATE.LIVE, LIVE_STATE.FINALIZING] },
+      };
+      // Persist an explicitly supplied hypothesis first, so a lost last snapshot can
+      // never turn real speech into "no speech".
+      if (incomingHypothesis) {
+        await col.findOneAndUpdate(
+          scope,
+          { $set: { "transcript.provisionalText": incomingHypothesis, updatedAt: ts } },
+          { returnDocument: "after" }
+        );
+      }
+      // A hypothesis may live in the CURRENT field or in the legacy preview slot.
+      const HYPOTHESIS_PRESENT = {
+        $or: [
+          { "transcript.provisionalText": { $exists: true, $ne: "" } },
+          { "preview.sourceText": { $exists: true, $ne: "" } },
+        ],
+      };
+      const provisional = await col.findOneAndUpdate(
+        { ...scope, ...HYPOTHESIS_PRESENT },
+        {
+          $set: {
+            liveState: LIVE_STATE.CANCELLED,
+            cancelledReason: "interim_only",
+            // Keep the readable live translation: it IS the translation of what was said.
+            "translation.unconfirmed": true,
+            "preview.status": "unconfirmed",
+            updatedAt: ts,
+          },
+          $inc: { serverVersion: 1 },
+        },
+        { returnDocument: "after" }
+      );
+      const cancelled =
+        provisional ||
+        (await col.findOneAndUpdate(
+          scope,
+          {
+            $set: {
+              liveState: LIVE_STATE.CANCELLED,
+              cancelledReason: "no_speech",
+              "translation.status": "idle",
+              "translation.translatedText": null,
+              "transcript.provisionalText": "",
+              preview: null,
+              updatedAt: ts,
+            },
+            $inc: { serverVersion: 1 },
+          },
+          { returnDocument: "after" }
+        ));
+      if (cancelled) {
+        emit(cancelled);
+        return { outcome: provisional ? "cancelled_interim_only" : "cancelled", doc: cancelled };
+      }
+      const existing = await col.findOne({ sessionId });
+      if (!existing) return { outcome: "not_found" };
+      if (String(existing.senderId) !== String(senderId)) return { outcome: "forbidden" };
+      return { outcome: "terminal", doc: existing };
+    }
 
     const updated = await col.findOneAndUpdate(
       {
@@ -261,26 +574,50 @@ export const createLiveService = ({ getDB, translateText, getIO, now = () => new
           "transcript.originalText": originalText,
           "transcript.revision": revision,
           transcriptRevision: revision,
+          // The confirmed transcript is now authoritative: a leftover hypothesis is
+          // cleared so it can never be shown next to the Final translation.
+          "transcript.provisionalText": "",
           "translation.claim": claim,
           "translation.forState": "live",
           "translation.status": "pending",
+          // The authoritative FINAL translation supersedes the provisional preview:
+          // the provisional slot is cleared as part of the SAME atomic transition, so
+          // the receiver can never show stale provisional text next to the final.
+          preview: null,
           ...queueMarker("VOICE_FINAL", { sessionId, revision, claim, forState: "final" }),
           updatedAt: ts,
         },
+        $inc: { serverVersion: 1 },
       },
       { returnDocument: "after" }
     );
 
     if (updated) {
       emit(updated);
-      scheduleTranslation(sessionId, {
-        revision,
-        text: originalText,
-        forState: "final",
-        claim,
-        senderLanguage: updated.transcript.senderLanguage,
-        receiverLanguage: updated.transcript.receiverLanguage,
-      });
+      const runPromise = scheduleTranslation(
+        sessionId,
+        {
+          revision,
+          text: originalText,
+          forState: "final",
+          claim,
+          senderLanguage: updated.transcript.senderLanguage,
+          receiverLanguage: updated.transcript.receiverLanguage,
+        },
+        { awaitRun: Boolean(awaitFinal) }
+      );
+      if (runPromise) {
+        // Durability: finish the FINAL translation WITHIN the request so it is not
+        // lost when a serverless function is frozen after responding. The outcome
+        // is unchanged ("finalizing"); the client reconciles the terminal state.
+        try {
+          await runPromise;
+        } catch {
+          // leave non-terminal for recovery / retry
+        }
+        const latest = await col.findOne({ sessionId });
+        return { outcome: "finalizing", doc: latest || updated };
+      }
       return { outcome: "finalizing", doc: updated };
     }
 
@@ -341,7 +678,7 @@ export const createLiveService = ({ getDB, translateText, getIO, now = () => new
         senderId,
         liveState: { $in: [LIVE_STATE.LIVE, LIVE_STATE.FINALIZING] },
       },
-      { $set: { liveState: LIVE_STATE.INTERRUPTED, updatedAt: now() } },
+      { $set: { liveState: LIVE_STATE.INTERRUPTED, preview: null, updatedAt: now() }, $inc: { serverVersion: 1 } },
       { returnDocument: "after" }
     );
     if (updated) emit(updated);
@@ -510,25 +847,57 @@ export const createLiveService = ({ getDB, translateText, getIO, now = () => new
   }
 
   // ---- server-side coalescer: one active translation per session ----
-  function scheduleTranslation(sessionId, task) {
+  // When `awaitRun` is set (and the queue is disabled), the caller may await the
+  // drain so the FINAL translation COMPLETES within the request — important on
+  // serverless hosts that freeze the process after the response is sent. This
+  // also covers the case where a live translation is already in flight.
+  // The slot for each kind of work is deliberately DIFFERENT, because the guarantees
+  // differ:
+  //   final   -> newest wins (the complete transcript is authoritative)
+  //   segment -> FIFO, NEVER dropped (every committed sentence must be translated)
+  //   preview -> newest wins (a provisional hypothesis is replaceable)
+  //   live    -> newest wins (legacy cumulative snapshot task)
+  // This is the ONE scheduling path for previews, segments and finalization.
+  function scheduleTranslation(sessionId, task, { awaitRun = false } = {}) {
     if (queueConfig().enabled) {
       void enqueueLiveIntent(sessionId, task);
-      return;
+      return null;
     }
-    const entry = inFlight.get(sessionId);
+    let entry = inFlight.get(sessionId);
     if (!entry) {
-      const e = { queued: null, final: null };
-      inFlight.set(sessionId, e);
-      void run(sessionId, e, task);
-      return;
+      let resolveDone;
+      const done = new Promise((resolve) => {
+        resolveDone = resolve;
+      });
+      entry = { queued: null, final: null, preview: null, segments: [], done };
+      inFlight.set(sessionId, entry);
+      Promise.resolve(run(sessionId, entry, task)).finally(() => resolveDone());
+      return awaitRun ? done : null;
     }
     if (task.forState === "final") entry.final = task; // finalization has priority
+    else if (task.forState === "segment") entry.segments.push(task); // never coalesced away
+    else if (task.forState === "preview") entry.preview = task; // newest preview only
     else entry.queued = task; // newest live snapshot wins
+    return awaitRun ? entry.done : null;
   }
+
+  // Priority: final > committed segments > provisional preview > legacy live.
+  const nextTask = (entry) =>
+    entry.final || entry.segments.shift() || entry.preview || entry.queued;
+
+  const taskMode = (task) =>
+    task.forState === "final" ? "final" : task.forState === "preview" ? "preview" : "live";
 
   async function run(sessionId, entry, firstTask) {
     let task = firstTask;
     while (task) {
+      // The task we are about to run leaves its slot; the OTHER droppable slots are
+      // cleared because a higher-priority task supersedes them by design.
+      const next = nextTask(entry);
+      entry.final = null;
+      entry.queued = null;
+      entry.preview = null;
+
       const t = startTrace("live.translate");
       t.mark("provider_start");
       const hasText = typeof task.text === "string" && task.text.trim().length > 0;
@@ -541,7 +910,8 @@ export const createLiveService = ({ getDB, translateText, getIO, now = () => new
             task.text,
             task.senderLanguage,
             task.receiverLanguage,
-            { mode: task.forState === "live" ? "live" : "final" }
+            // A segment keeps the segment-aware prompt via its bounded context.
+            { mode: taskMode(task), context: task.context }
           );
         } catch (e) {
           status = "failed";
@@ -550,31 +920,60 @@ export const createLiveService = ({ getDB, translateText, getIO, now = () => new
       }
       t.mark("provider_done");
       try {
-        await applyTranslation({
-          sessionId,
-          revision: task.revision,
-          forState: task.forState,
-          translatedText: status === "done" ? translatedText : null,
-          status,
-          claim: task.claim,
-          errorCode,
-        });
+        if (task.forState === "segment") {
+          const committed = await commitSegment({
+            sessionId,
+            index: task.index,
+            revision: task.revision,
+            status,
+            translatedText: status === "done" ? translatedText : null,
+            errorCode,
+          });
+          if (typeof task.resolve === "function") {
+            task.resolve({ outcome: committed ? status : "superseded", doc: committed });
+          }
+        } else {
+          await applyTranslation({
+            sessionId,
+            revision: task.revision,
+            forState: task.forState,
+            translatedText: status === "done" ? translatedText : null,
+            status,
+            claim: task.claim,
+            errorCode,
+            // A live translation of a transcript that still contains an unstable
+            // hypothesis is marked provisional, so the receiver can label it
+            // "Live — may change." while it waits for confirmed recognition.
+            provisional: Boolean(task.provisional),
+          });
+        }
       } catch {
         // Persistence failure: leave the document non-terminal for recovery/retry.
+        if (typeof task.resolve === "function") task.resolve({ outcome: "superseded" });
       }
       t.mark("persist");
       t.end();
-      const next = entry.final || entry.queued;
-      entry.final = null;
-      entry.queued = null;
       task = next;
     }
-    inFlight.delete(sessionId);
+    // Close the "work queued during the final iteration" race: if something
+    // arrived while we were finishing, keep the entry and drain it.
+    const latest = inFlight.get(sessionId);
+    const late = latest ? nextTask(latest) : null;
+    if (late) {
+      latest.final = null;
+      latest.queued = null;
+      latest.preview = null;
+      await run(sessionId, latest, late);
+      return;
+    }
+    if (latest === entry) inFlight.delete(sessionId);
   }
 
   return {
     startSession,
     applySnapshot,
+    applySegment,
+    applyPreview,
     applyTranslation,
     claimExecution,
     finalizeSession,

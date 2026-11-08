@@ -1,10 +1,11 @@
 "use client";
 
 import { getInitials } from "@/utils/chatHelpers";
+import { connectionLabel } from "@/lib/client/realtimeSocket";
 import { ArrowLeft, MoreHorizontal } from "lucide-react";
 import { useState } from "react";
 
-const ChatHeader = ({ person, onBack }) => {
+const ChatHeader = ({ person, onBack, connectionStatus = "connected", recovered = 0 }) => {
   const [failedPhotoUrl, setFailedPhotoUrl] = useState(null);
 
   return (
@@ -39,6 +40,18 @@ const ChatHeader = ({ person, onBack }) => {
           KKI community member
         </p>
       </div>
+
+      {(connectionStatus !== "connected" || recovered > 0) && (
+        <span
+          role="status"
+          aria-live="polite"
+          className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+            connectionStatus === "connected" ? "bg-emerald-50 text-emerald-700" : "bg-amber-50 text-amber-700"
+          }`}
+        >
+          {connectionStatus === "connected" ? `Recovered ${recovered}` : connectionLabel(connectionStatus)}
+        </span>
+      )}
 
       <button
         type="button"

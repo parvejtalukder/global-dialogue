@@ -365,11 +365,21 @@ const main = async () => {
       senderLanguage: "en",
       receiverLanguage: "bn",
     });
-    await svc.applySnapshot({ senderId: sender._id, sessionId: "S9", revision: 1, originalText: "hi" });
+    await svc.applySegment({ senderId: sender._id, sessionId: "S9", index: 0, revision: 1, text: "hi" });
     await delay(30);
     let pend = await pendingBatch(db, 100);
-    ok("I snapshot -> durable live intent", pend.some((i) => i.sessionId === "S9" && i.kind === JOB_KIND.VOICE_LIVE));
-    await svc.finalizeSession({ senderId: sender._id, sessionId: "S9", revision: 2, originalText: "hello world" });
+    ok("I segment -> durable live intent", pend.some((i) => i.sessionId === "S9" && i.kind === JOB_KIND.VOICE_LIVE));
+    await svc.applySnapshot({ senderId: sender._id, sessionId: "S9", revision: 2, originalText: "hi there" });
+    await delay(30);
+    // A snapshot is transcript-only now: the growing transcript is no longer enqueued
+    // for translation (latest-only coalescing would drop distinct sentences), so the
+    // durable live intent must still be exactly the one created by the segment.
+    pend = await pendingBatch(db, 100);
+    ok(
+      "I1 snapshot does not enqueue its own live intent",
+      pend.filter((i) => i.sessionId === "S9" && i.kind === JOB_KIND.VOICE_LIVE).length === 1
+    );
+    await svc.finalizeSession({ senderId: sender._id, sessionId: "S9", revision: 3, originalText: "hello world" });
     await delay(30);
     pend = await pendingBatch(db, 100);
     const s9 = pend.filter((i) => i.sessionId === "S9");

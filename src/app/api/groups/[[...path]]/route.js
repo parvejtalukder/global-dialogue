@@ -12,7 +12,7 @@ export const runtime = "nodejs";
 // never trusted for identity, roles, receiver lists, or languages.
 const readBody = async (request) => request.json().catch(() => ({}));
 
-const dispatch = async ({ method, path, actor, body, request }) => {
+const dispatch = async ({ method, path, actor, body, request, query = {} }) => {
   const svc = groupService();
   const [groupId, section, ...rest] = path;
 
@@ -82,6 +82,21 @@ const dispatch = async ({ method, path, actor, body, request }) => {
     throw new ApiError(405, "Method not allowed.");
   }
 
+  if (section === "updates" && method === "GET") {
+    // Bounded catch-up after a reconnect. Cursor is (updatedAt, id) so updates to
+    // EXISTING turns are recovered too; `sinceTurnId` kept as a legacy fallback.
+    return {
+      data: await svc.listTurnsSince({
+        actor,
+        groupId,
+        sinceUpdatedAt: query.sinceUpdatedAt,
+        sinceId: query.sinceId,
+        sinceTurnId: query.sinceTurnId,
+        limit: query.limit,
+      }),
+    };
+  }
+
   if (section === "history-language" && method === "POST") {
     return { data: await svc.generateHistoryLanguage({ actor, groupId, language: body.language, limit: body.limit }) };
   }
@@ -92,10 +107,11 @@ const dispatch = async ({ method, path, actor, body, request }) => {
 const handle = async (request, { params }) => {
   try {
     const { path = [] } = await params;
+    const query = Object.fromEntries(new URL(request.url).searchParams);
     const { uid } = await verifyFirebaseToken(request);
     const actor = await groupService().loadActor(uid);
     const body = request.method === "GET" ? {} : await readBody(request);
-    const result = await dispatch({ method: request.method, path, actor, body, request });
+    const result = await dispatch({ method: request.method, path, actor, body, request, query });
     return json({ success: true, ...(result.data ? { data: result.data } : {}), ...(result.data && result.data.groups ? { groups: result.data.groups } : {}) }, result.status || 200);
   } catch (error) {
     return handleApiError(error);

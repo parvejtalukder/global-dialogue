@@ -9,6 +9,7 @@ import SelectLanguage from "@/components/popups/SelectLanguage";
 import useChat from "@/hooks/useChat";
 import useGroups from "@/hooks/useGroups";
 import { isSystemAdminUser } from "@/lib/client/roles";
+import { isListHidden } from "@/lib/client/groupNav";
 
 const Chat = () => {
   const {
@@ -50,6 +51,8 @@ const Chat = () => {
 
     loadingList,
     bottomRef,
+    connectionStatus,
+    recovered,
   } = useChat();
 
   const isSystemAdmin = isSystemAdminUser(user);
@@ -75,6 +78,7 @@ const Chat = () => {
         <div className="mx-auto flex h-full max-w-[1600px] overflow-hidden border-slate-200 bg-white md:rounded-2xl md:border md:shadow-sm">
           <ChatSidebar
             mobileChatOpen={mobileChatOpen}
+            listHidden={isListHidden({ mobileChatOpen, groupSelected: Boolean(groups.selected) })}
             activeTab={activeTab}
             onTabChange={handleTabChange}
             conversationsCount={conversations.length}
@@ -98,6 +102,8 @@ const Chat = () => {
             groupsError={groups.groupsError}
             groupsLoading={groups.groupsLoading}
             onRetryGroups={groups.loadGroups}
+            groupsRequestingIds={groups.requestingIds}
+            groupsRequestError={groups.requestError}
           />
 
           {groups.selected ? (
@@ -125,6 +131,8 @@ const Chat = () => {
               onRemove={groups.removeMember}
               onAssignAdmin={groups.assignAdmin}
               onDecide={groups.decideJoinRequest}
+              connectionStatus={groups.connectionStatus}
+              recovered={groups.recovered}
             />
           ) : (
             <ChatWindow
@@ -144,6 +152,8 @@ const Chat = () => {
               onDismissError={dismissError}
               onExploreMembers={handleFindPeople}
               onRequestLanguageSetup={() => setShowLanguagePopup(true)}
+              connectionStatus={connectionStatus}
+              recovered={recovered}
             />
           )}
         </div>

@@ -26,9 +26,17 @@ const useChat = () => {
     const [sending, setSending] = useState(false);
     const [error, setError] = useState("");
     const [mobileChatOpen, setMobileChatOpen] = useState(false);
+    const [connectionStatus, setConnectionStatus] = useState("connecting");
+    const [recovered, setRecovered] = useState(0);
     const bottomRef = useRef(null);
     const requestIdRef = useRef(0);
     const activeChatIdRef = useRef("");
+    const messagesRef = useRef([]);
+
+    // Cursor source for bounded DM catch-up after a (re)connect.
+    useEffect(() => {
+        messagesRef.current = messages;
+    }, [messages]);
 
     useEffect(() => {
         if (!loading && dbUser && !dbUser.language) {
@@ -140,20 +148,84 @@ const useChat = () => {
         )
       }
 
+      // A record may only touch the OPEN conversation, and only if it involves me. This
+      // is the same rule as `newMessage`; it is applied to live updates and to catch-up
+      // pages so a live bubble from ANOTHER partner can never contaminate the
+      // conversation currently on screen (or the previews derived from it).
+      const belongsToOpenConversation = (message) => {
+        const myId = String(dbUser._id);
+        const sender = String(message?.senderId?._id ?? message?.senderId ?? "");
+        const receiver = String(message?.receiverId?._id ?? message?.receiverId ?? "");
+        const selectedId = activeChatIdRef.current;
+        if (!selectedId) return false;
+        if (sender !== myId && receiver !== myId) return false;
+        return (
+          (sender === myId && receiver === selectedId) ||
+          (sender === selectedId && receiver === myId)
+        );
+      };
+
       const handleLiveMessage = (incoming) => {
+        if (!belongsToOpenConversation(incoming)) return;
         setMessages((previous) => applyLiveMessage(previous, incoming));
       };
+
+      // BOUNDED missed-update recovery: (updatedAt, id) cursor + pagination, so a
+      // page boundary cannot lose an update. Participant-only endpoint, capped.
+      const handleConnect = async () => {
+        setConnectionStatus("connected");
+        try {
+          let cursor = null;
+          for (const m of messagesRef.current) {
+            const u = m?.updatedAt || m?.createdAt;
+            if (!u) continue;
+            if (!cursor || new Date(u).getTime() > new Date(cursor.updatedAt).getTime()) {
+              cursor = { updatedAt: u, id: m?._id };
+            }
+          }
+          let recoveredCount = 0;
+          for (let page = 0; page < 5; page += 1) {
+            const qs = new URLSearchParams({ limit: "100" });
+            if (cursor?.updatedAt) {
+              qs.set("since", new Date(cursor.updatedAt).toISOString());
+              qs.set("sinceId", String(cursor.id ?? ""));
+            }
+            const res = await apiFetch(`/messages/updates?${qs.toString()}`);
+            const missed = res?.data?.messages ?? [];
+            const relevant = missed.filter(
+              (m) => m.kind !== "live" || belongsToOpenConversation(m)
+            );
+            if (relevant.length) {
+              setMessages((previous) => mergeMessages(previous, relevant));
+              recoveredCount += relevant.length;
+            }
+            if (!res?.data?.hasMore || !res?.data?.nextCursor) break;
+            cursor = res.data.nextCursor;
+          }
+          if (recoveredCount) setRecovered(recoveredCount);
+        } catch {
+          // best-effort: history reloads still cover the visible chat
+        }
+      };
+      const handleDisconnect = () => setConnectionStatus("reconnecting");
+      const handleConnectError = () => setConnectionStatus("offline");
 
       socket.on("newMessage", handleNewMessage);
       socket.on("messageTranslated", handleMessageTranslated);
       socket.on("messageTranslationFailed", handleMessageTranslationFailed);
       socket.on("liveMessage", handleLiveMessage);
+      socket.on("connect", handleConnect);
+      socket.on("disconnect", handleDisconnect);
+      socket.on("connect_error", handleConnectError);
 
       return () => {
         socket.off("newMessage", handleNewMessage);
         socket.off("messageTranslated", handleMessageTranslated);
         socket.off("messageTranslationFailed", handleMessageTranslationFailed);
         socket.off("liveMessage", handleLiveMessage);
+        socket.off("connect", handleConnect);
+        socket.off("disconnect", handleDisconnect);
+        socket.off("connect_error", handleConnectError);
       };
 
     }, [socket, dbUser?._id, loadConversations]);
@@ -395,6 +467,8 @@ const useChat = () => {
         openChat,
         closeMobileChat,
         mobileChatOpen,
+        connectionStatus,
+        recovered,
 
         messages,
         loadingMessages,

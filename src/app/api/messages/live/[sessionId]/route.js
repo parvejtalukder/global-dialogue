@@ -24,11 +24,16 @@ export async function PATCH(request, { params }) {
     const body = await request.json().catch(() => ({}));
     const revision = Number(body.revision);
     const originalText = typeof body.originalText === "string" ? body.originalText : "";
+    // The unstable hypothesis is a SEPARATE field: it can never become confirmed text.
+    const provisionalText = typeof body.provisionalText === "string" ? body.provisionalText : "";
     if (!Number.isInteger(revision) || revision < 1) {
       throw new ApiError(400, "Invalid revision.");
     }
     if (originalText.length > LIVE_MAX_TEXT) {
       throw new ApiError(413, "Transcript too long.");
+    }
+    if (provisionalText.length > LIVE_MAX_TEXT) {
+      throw new ApiError(413, "Provisional transcript too long.");
     }
     const sender = await (await getDB())
       .collection("users")
@@ -40,6 +45,7 @@ export async function PATCH(request, { params }) {
       sessionId,
       revision,
       originalText,
+      provisionalText,
     });
 
     if (res.outcome === "accepted" || res.outcome === "idempotent") {

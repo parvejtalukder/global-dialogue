@@ -33,6 +33,8 @@ const main = async () => {
     await svc.startSession({ sender, receiverId, sessionId: "P2", senderLanguage: "en", receiverLanguage: "bn" });
     await svc.applySnapshot({ senderId: sender._id, sessionId: "P2", revision: 1, originalText: "hello" });
     await delay(15);
+    // Establish the prior readable translation the way the segment pipeline does.
+    await svc.applyTranslation({ sessionId: "P2", revision: 1, forState: "live", translatedText: "T:hello", status: "done" });
     const col = db.collection("messages");
     const realUpdate = col.findOneAndUpdate.bind(col);
     col.findOneAndUpdate = async (filter, update, opts) => {
@@ -59,6 +61,8 @@ const main = async () => {
     await svc.startSession({ sender, receiverId, sessionId: "P3", senderLanguage: "en", receiverLanguage: "bn" });
     await svc.applySnapshot({ senderId: sender._id, sessionId: "P3", revision: 1, originalText: "hello" });
     await delay(15);
+    // Establish the prior readable translation the way the segment pipeline does.
+    await svc.applyTranslation({ sessionId: "P3", revision: 1, forState: "live", translatedText: "T:hello", status: "done" });
     await svc.finalizeSession({ senderId: sender._id, sessionId: "P3", revision: 2, originalText: "BOOM" });
     await delay(20);
     const doc = db.collection("messages").docs[0];
