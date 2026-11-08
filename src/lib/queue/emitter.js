@@ -9,8 +9,10 @@ export async function getEmitter() {
   const cfg = queueConfig();
   if (!cfg.redisUrl) return null;
   if (emitter) return emitter;
-  const { createClient } = await import("redis");
-  const { Emitter } = await import("@socket.io/redis-emitter");
+  const redisSpecifier = "redis"; // optional dep: do not resolve at build time
+  const { createClient } = await import(redisSpecifier);
+  const emitterSpecifier = "@socket.io/redis-emitter";
+  const { Emitter } = await import(emitterSpecifier);
   const publisher = createClient({ url: cfg.redisUrl });
   await publisher.connect();
   emitter = new Emitter(publisher, { key: cfg.prefix });

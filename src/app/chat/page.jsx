@@ -1,15 +1,21 @@
 "use client";
 
+import { useEffect } from "react";
 import ChatSidebar from "@/components/chat/ChatSidebar";
 import ChatWindow from "@/components/chat/ChatWindow";
+import GroupWindow from "@/components/groups/GroupWindow";
 import Loader from "@/components/Loader";
 import SelectLanguage from "@/components/popups/SelectLanguage";
 import useChat from "@/hooks/useChat";
+import useGroups from "@/hooks/useGroups";
+import { isSystemAdminUser } from "@/lib/client/roles";
 
 const Chat = () => {
   const {
     loading,
     dbUser,
+    user,
+    socket,
 
     showLanguagePopup,
     setShowLanguagePopup,
@@ -46,6 +52,14 @@ const Chat = () => {
     bottomRef,
   } = useChat();
 
+  const isSystemAdmin = isSystemAdminUser(user);
+  const groups = useGroups({ socket, dbUser, isSystemAdmin });
+
+  useEffect(() => {
+    if (!loading && dbUser?._id) void groups.loadGroups();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loading, dbUser?._id]);
+
   if (loading) return <Loader />;
 
   return (
@@ -69,28 +83,66 @@ const Chat = () => {
             loadingList={loadingList}
             visiblePeople={visiblePeople}
             selectedUser={selectedUser}
-            onSelectPerson={openChat}
+            onSelectPerson={(person) => {
+              groups.close();
+              openChat(person);
+            }}
             onFindPeople={handleFindPeople}
+            groups={groups.groups}
+            selectedGroupId={groups.selected?._id}
+            groupsBusy={groups.busy}
+            onOpenGroup={groups.open}
+            onRequestJoinGroup={groups.requestJoin}
+            isSystemAdmin={isSystemAdmin}
+            onCreateGroup={groups.createGroup}
           />
 
-          <ChatWindow
-            selectedUser={selectedUser}
-            messages={messages}
-            loadingMessages={loadingMessages}
-            currentUserId={currentUserId}
-            mobileChatOpen={mobileChatOpen}
-            error={error}
-            draft={draft}
-            sending={sending}
-            bottomRef={bottomRef}
-            onBack={closeMobileChat}
-            onDraftChange={setDraft}
-            onSend={handleSend}
-            onSendImage={handleSendImage}
-            onDismissError={dismissError}
-            onExploreMembers={handleFindPeople}
-            onRequestLanguageSetup={() => setShowLanguagePopup(true)}
-          />
+          {groups.selected ? (
+            <GroupWindow
+              detail={groups.detail}
+              turns={groups.turns}
+              joinRequests={groups.joinRequests}
+              isAdmin={groups.isAdmin}
+              isSystemAdmin={isSystemAdmin}
+              currentUserId={groups.currentUserId}
+              currentLanguage={dbUser?.language}
+              speakerStatus={groups.speakerStatus}
+              speaking={groups.speaking}
+              busy={groups.busy}
+              error={groups.error}
+              onClose={groups.close}
+              onLeave={groups.leave}
+              onRaise={groups.raiseHand}
+              onLower={groups.lowerHand}
+              onStart={groups.startSpeaking}
+              onStop={groups.stopSpeaking}
+              onGrant={groups.grantFloor}
+              onEnd={groups.endTurn}
+              onTransfer={groups.transferFloor}
+              onRemove={groups.removeMember}
+              onAssignAdmin={groups.assignAdmin}
+              onDecide={groups.decideJoinRequest}
+            />
+          ) : (
+            <ChatWindow
+              selectedUser={selectedUser}
+              messages={messages}
+              loadingMessages={loadingMessages}
+              currentUserId={currentUserId}
+              mobileChatOpen={mobileChatOpen}
+              error={error}
+              draft={draft}
+              sending={sending}
+              bottomRef={bottomRef}
+              onBack={closeMobileChat}
+              onDraftChange={setDraft}
+              onSend={handleSend}
+              onSendImage={handleSendImage}
+              onDismissError={dismissError}
+              onExploreMembers={handleFindPeople}
+              onRequestLanguageSetup={() => setShowLanguagePopup(true)}
+            />
+          )}
         </div>
       </main>
     </>

@@ -2,9 +2,9 @@
 // the logic stays unit-testable without Redis/bullmq installed.
 import { queueConfig, TRANSLATION_QUEUE_NAME } from "./config.js";
 import { getRedis } from "./redis.js";
-import { processIntent, isDeferral } from "./worker-core.js";
+import { processIntent, processGroupIntent, isDeferral } from "./worker-core.js";
 import { emitToRooms } from "./emitter.js";
-import { getIntent, markDone, markFailed, INTENT } from "./intents.js";
+import { getIntent, markDone, markFailed, INTENT, JOB_KIND } from "./intents.js";
 import { isHighKind } from "./scheduler.js";
 import {
   acquireProviderSlot,
@@ -22,6 +22,8 @@ import {
 } from "./leases.js";
 import { applyTextTranslation } from "../server/translation-apply.js";
 import { publicLiveMessage } from "../server/live.js";
+import { publicTurn } from "../server/groups.js";
+import { ObjectId } from "mongodb";
 
 const SETTLE_STATUSES = [INTENT.DONE, INTENT.FAILED, INTENT.SUPERSEDED];
 
@@ -30,7 +32,8 @@ export async function startWorker({ getDB, translateText, createLiveService }) {
   if (!cfg.enabled) {
     throw new Error("TRANSLATION_QUEUE is not enabled (set TRANSLATION_QUEUE=1).");
   }
-  const { Worker } = await import("bullmq");
+  const specifier = "bullmq"; // optional dep: do not resolve at build time
+  const { Worker } = await import(specifier);
   const connection = await getRedis();
   let workerRef = null;
 
@@ -136,6 +139,88 @@ export async function startWorker({ getDB, translateText, createLiveService }) {
       ),
   });
 
+  // Publish a group turn ONLY to the personal rooms of CURRENT active members —
+  // never to the (possibly stale) group room — so removed/unauthorized members
+  // receive no protected content. Each member's own sockets pick their language.
+  const emitGroupTurnToMembers = async (db, groupId, turn) => {
+    const members = await db
+      .collection("group_members")
+      .find({ groupId: new ObjectId(groupId), status: "active" })
+      .toArray();
+    const payload = publicTurn(turn);
+    for (const member of members) {
+      await emitToRooms([`user:${String(member.userId)}`], "groupTurn", payload);
+    }
+  };
+
+  const groupDepsFor = (db) => ({
+    loadIntent: (id) => getIntent(db, id),
+    loadGroupTurn: (intent) =>
+      db.collection("group_turns").findOne({
+        groupId: new ObjectId(intent.groupId),
+        turnId: intent.turnId,
+      }),
+    // Atomic dedupe per (language, revision, mode, attempt): a duplicate delivery
+    // cannot claim an already-owned key.
+    claimGroupTranslation: async ({ intent }) => {
+      const key = `${intent.revision ?? 0}:${intent.mode}:${intent.attempt ?? 1}`;
+      const claimed = await db.collection("group_turns").findOneAndUpdate(
+        {
+          groupId: new ObjectId(intent.groupId),
+          turnId: intent.turnId,
+          [`translations.${intent.language}.pendingKey`]: { $ne: key },
+        },
+        {
+          $set: {
+            [`translations.${intent.language}.pendingKey`]: key,
+            [`translations.${intent.language}.status`]: "pending",
+            [`translations.${intent.language}.updatedAt`]: new Date(),
+          },
+        },
+        { returnDocument: "after" }
+      );
+      return Boolean(claimed);
+    },
+    translateText: limitedTranslate,
+    // Atomic commit guarded by the claim key. On failure only THIS language is
+    // touched — previously readable text/revision is preserved.
+    applyGroupTranslation: async ({ intent, translatedText, status, errorCode }) => {
+      const key = `${intent.revision ?? 0}:${intent.mode}:${intent.attempt ?? 1}`;
+      const lang = intent.language;
+      const set = {
+        [`translations.${lang}.status`]: status,
+        [`translations.${lang}.updatedAt`]: new Date(),
+      };
+      if (status === "done") {
+        set[`translations.${lang}.text`] = translatedText;
+        set[`translations.${lang}.revision`] = intent.revision;
+        set[`translations.${lang}.mode`] = intent.mode;
+        set[`translations.${lang}.errorCode`] = null;
+      } else {
+        set[`translations.${lang}.errorCode`] = errorCode || "translate_error";
+      }
+      const updated = await db.collection("group_turns").findOneAndUpdate(
+        {
+          groupId: new ObjectId(intent.groupId),
+          turnId: intent.turnId,
+          [`translations.${lang}.pendingKey`]: key,
+        },
+        { $set: set },
+        { returnDocument: "after" }
+      );
+      if (updated) await emitGroupTurnToMembers(db, String(intent.groupId), updated);
+      return updated;
+    },
+    markDone: (id) => markDone(db, id),
+    markFailed: (id, code) => markFailed(db, id, code),
+    markSuperseded: (id) =>
+      db.collection("translation_intents").findOneAndUpdate(
+        { _id: id },
+        { $set: { status: INTENT.SUPERSEDED, updatedAt: new Date() } },
+        { returnDocument: "after" }
+      ),
+  });
+
 
   const handler = async (job) => {
     const db = await getDB();
@@ -180,6 +265,12 @@ export async function startWorker({ getDB, translateText, createLiveService }) {
         await service.claimExecution({ sessionId: intent.sessionId, owner });
       }
 
+      if (intent.kind === JOB_KIND.GROUP_TURN) {
+        return await processGroupIntent({
+          intentId: job.data.intentId,
+          deps: groupDepsFor(db),
+        });
+      }
       return await processIntent({
         intentId: job.data.intentId,
         deps: depsFor(db, service, lease, owner),

@@ -106,6 +106,22 @@ class MockCollection {
       },
     };
   }
+  async deleteOne(filter) {
+    const idx = this.docs.findIndex((d) => matches(d, filter));
+    if (idx === -1) return { deletedCount: 0 };
+    this.docs.splice(idx, 1);
+    return { deletedCount: 1 };
+  }
+  async deleteMany(filter) {
+    const before = this.docs.length;
+    for (let i = this.docs.length - 1; i >= 0; i--) {
+      if (matches(this.docs[i], filter)) this.docs.splice(i, 1);
+    }
+    return { deletedCount: before - this.docs.length };
+  }
+  async countDocuments(filter) {
+    return this.docs.filter((d) => matches(d, filter)).length;
+  }
 }
 
 export function createMockDB() {

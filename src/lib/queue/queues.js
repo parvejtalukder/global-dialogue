@@ -7,7 +7,8 @@ let queue = null;
 export async function getQueue() {
   if (queue) return queue;
   const cfg = queueConfig();
-  const { Queue } = await import("bullmq");
+  const specifier = "bullmq"; // optional dep: do not resolve at build time
+  const { Queue } = await import(specifier);
   const connection = await getRedis();
   queue = new Queue(TRANSLATION_QUEUE_NAME, {
     connection,

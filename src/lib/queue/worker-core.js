@@ -130,3 +130,88 @@ export async function processIntent({ intentId, deps }) {
   await markDone(intent._id, now());
   return { outcome: "done", applied: Boolean(applied) };
 }
+
+// Processes ONE durable GROUP_TURN intent (voice→text translation for a group
+// turn). Revalidates authoritative turn state BEFORE processing; commits are
+// guarded atomically (see the worker's applyGroupTranslation).
+export async function processGroupIntent({ intentId, deps }) {
+  const {
+    loadIntent,
+    loadGroupTurn,
+    claimGroupTranslation,
+    translateText,
+    applyGroupTranslation,
+    markDone,
+    markFailed,
+    markSuperseded,
+    now = () => new Date(),
+  } = deps;
+
+  const intent = await loadIntent(intentId);
+  if (!intent) return { outcome: "missing" };
+  if (intent.status === INTENT.SUPERSEDED) return { outcome: "superseded" };
+  if (intent.status === INTENT.DONE || intent.status === INTENT.FAILED) {
+    return { outcome: "already_settled" };
+  }
+
+  const turn = await loadGroupTurn(intent);
+  if (!turn) {
+    await markFailed(intent._id, "turn_missing", now());
+    return { outcome: "turn_missing" };
+  }
+
+  const lang = String(intent.language || "").trim().toLowerCase();
+  const source = String(turn.speakerLanguage || "").trim().toLowerCase();
+  if (!lang || !source || lang === source) {
+    await markDone(intent._id, now());
+    return { outcome: "noop_language" };
+  }
+
+  const text = turn.transcript?.originalText || "";
+  if (!text.trim()) {
+    await markDone(intent._id, now());
+    return { outcome: "empty" };
+  }
+
+  const mode = intent.mode === "final" ? "final" : "live";
+  const acceptedRevision = turn.transcript?.transcriptRevision ?? 0;
+
+  if (mode === "live") {
+    // Fresh content is only accepted while the turn is still recording...
+    if (turn.state !== "recording") {
+      await markSuperseded(intent._id, now());
+      return { outcome: "superseded_not_recording" };
+    }
+    // ...and only for the current (or newer) accepted revision.
+    if ((intent.revision ?? 0) < acceptedRevision) {
+      await markSuperseded(intent._id, now());
+      return { outcome: "superseded_stale" };
+    }
+  }
+  // FINAL content is allowed even after the turn has ENDED — only already
+  // accepted content is translated; no fresh content is inferred.
+
+  const claimed = await claimGroupTranslation({ intent });
+  if (!claimed) {
+    // Another worker already owns (or finished) this language/revision/mode.
+    await markDone(intent._id, now());
+    return { outcome: "deduped" };
+  }
+
+  let out = "";
+  try {
+    out = await translateText(text, source, lang, { mode });
+  } catch (error) {
+    if (isDeferral(error)) throw error; // never settle a local deferral
+    const code = (error && error.code) || "translate_error";
+    if (isTransientError(error)) throw error; // bounded provider retry
+    await applyGroupTranslation({ intent, translatedText: null, status: "failed", errorCode: code });
+    await markFailed(intent._id, code, now());
+    return { outcome: "failed", code };
+  }
+
+  await applyGroupTranslation({ intent, translatedText: out, status: "done", errorCode: null });
+  await markDone(intent._id, now());
+  return { outcome: "done" };
+}
+

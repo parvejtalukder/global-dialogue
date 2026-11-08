@@ -16,11 +16,13 @@ export const JOB_KIND = {
   VOICE_LIVE: "VOICE_LIVE",
   VOICE_FINAL: "VOICE_FINAL",
   RETRY: "RETRY",
+  GROUP_TURN: "GROUP_TURN",
 };
 
 // BullMQ priority: LOWER number = processed first (1 is highest).
 export const KIND_PRIORITY = {
   [JOB_KIND.VOICE_FINAL]: 1,
+  [JOB_KIND.GROUP_TURN]: 2,
   [JOB_KIND.RETRY]: 2,
   [JOB_KIND.VOICE_LIVE]: 5,
   [JOB_KIND.TEXT]: 10,
@@ -37,6 +39,11 @@ export const dedupeKeyFor = ({
   revision,
   claim,
   forState,
+  groupId,
+  turnId,
+  language,
+  mode,
+  attempt,
 }) => {
   switch (kind) {
     case JOB_KIND.TEXT:
@@ -47,6 +54,10 @@ export const dedupeKeyFor = ({
       return `vf:${sessionId}:${revision ?? 0}`;
     case JOB_KIND.RETRY:
       return `rt:${String(messageId)}:${forState ?? "f"}:${revision ?? 0}:${claim ?? "x"}`;
+    case JOB_KIND.GROUP_TURN:
+      // Deduplicate per (group, turn, language, revision, mode); the explicit
+      // attempt identity lets an intentional retry create a new job.
+      return `gt:${groupId}:${turnId}:${language}:${revision ?? 0}:${mode}:${attempt ?? 1}`;
     default:
       return `k:${kind}:${String(messageId)}`;
   }
@@ -58,18 +69,34 @@ export async function createIntent(
   db,
   {
     kind,
-    messageId,
+    messageId = null,
     sessionId = null,
     revision = null,
     claim = null,
     forState = null,
+    groupId = null,
+    turnId = null,
+    language = null,
+    mode = null,
     attempt = 1,
     now = new Date(),
   }
 ) {
   const c = col(db);
   const rev = revision ?? 0;
-  const dedupeKey = dedupeKeyFor({ kind, messageId, sessionId, revision, claim, forState });
+  const dedupeKey = dedupeKeyFor({
+    kind,
+    messageId,
+    sessionId,
+    revision,
+    claim,
+    forState,
+    groupId,
+    turnId,
+    language,
+    mode,
+    attempt,
+  });
 
   // Revision-aware coalescing: an OLDER create can never supersede NEWER work.
   // - VOICE_FINAL is the authoritative result, so it supersedes live work at or
@@ -114,6 +141,10 @@ export async function createIntent(
     revision,
     claim,
     forState,
+    groupId,
+    turnId,
+    language,
+    mode,
     attempt,
     dedupeKey,
     status: INTENT.PENDING,

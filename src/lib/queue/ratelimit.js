@@ -2,7 +2,7 @@
 // workers/queues cannot independently exceed a shared provider quota.
 export async function acquireProviderSlot(
   redis,
-  { key = "gd:provider:rl", max, durationMs, now = Date.now() }
+  { key = "gd:provider:rl", max, durationMs, now = Date.now() } = {}
 ) {
   if (!max || max <= 0) return { allowed: true, retryAfterMs: 0 };
   const window = Math.floor(now / durationMs);
@@ -35,7 +35,7 @@ return 0`;
 
 export async function setProviderPause(
   redis,
-  { key = "gd:provider:pause", retryAfterMs, now = Date.now() }
+  { key = "gd:provider:pause", retryAfterMs, now = Date.now() } = {}
 ) {
   if (!retryAfterMs || retryAfterMs <= 0) return false;
   const proposedUntil = now + retryAfterMs;
@@ -61,7 +61,7 @@ export async function setProviderPause(
 
 export async function providerPauseRemainingMs(
   redis,
-  { key = "gd:provider:pause", now = Date.now() }
+  { key = "gd:provider:pause", now = Date.now() } = {}
 ) {
   const value = await redis.get(key);
   if (!value) return 0;

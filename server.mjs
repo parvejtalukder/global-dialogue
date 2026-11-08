@@ -1,6 +1,7 @@
 import { createServer } from "node:http";
 import nextApp from "next";
 import { Server as SocketIOServer } from "socket.io";
+import { ObjectId } from "mongodb";
 
 import { getDB } from "./src/lib/server/db.js";
 import { getAdminAuth } from "./src/lib/server/firebase-admin.js";
@@ -92,6 +93,32 @@ app.prepare().then(async () => {
     const userId = socket.data.userId;
 
     socket.join(`user:${userId}`);
+
+    // Group subscriptions are authorized server-side on every join. A client
+    // may never assert its own membership, role, or the room it belongs to.
+    socket.on("group:join", async (payload = {}, ack) => {
+      try {
+        const groupId = payload.groupId;
+        if (!groupId || !ObjectId.isValid(groupId)) return ack?.({ ok: false, error: "invalid_group" });
+        const db = await getDB();
+        const user = await db.collection("users").findOne({ _id: new ObjectId(userId) });
+        const membership = await db.collection("group_members").findOne({
+          groupId: new ObjectId(groupId),
+          userId: new ObjectId(userId),
+          status: "active",
+        });
+        // System admins may observe any group; everyone else must be a member.
+        if (!membership && user?.role !== "admin") return ack?.({ ok: false, error: "forbidden" });
+        socket.join(`group:${groupId}`);
+        ack?.({ ok: true });
+      } catch {
+        ack?.({ ok: false, error: "error" });
+      }
+    });
+
+    socket.on("group:leave", (payload = {}) => {
+      if (payload.groupId) socket.leave(`group:${payload.groupId}`);
+    });
 
     console.log("User connected:", userId);
     console.log("Socket ID:", socket.id);

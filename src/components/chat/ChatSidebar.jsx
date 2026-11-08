@@ -1,6 +1,7 @@
 "use client";
 
 import ConversationItem from "@/components/chat/ConversationItem";
+import GroupsSection from "@/components/groups/GroupsSection";
 import { getId } from "@/utils/chatHelpers";
 import {
   HomeIcon,
@@ -24,6 +25,13 @@ const ChatSidebar = ({
   selectedUser,
   onSelectPerson,
   onFindPeople,
+  groups,
+  selectedGroupId,
+  groupsBusy,
+  onOpenGroup,
+  onRequestJoinGroup,
+  isSystemAdmin,
+  onCreateGroup,
 }) => {
   const tabClass = (tab) =>
     `flex items-center justify-center gap-2 rounded-lg px-2 py-2.5 text-sm font-semibold transition ${
@@ -97,6 +105,16 @@ const ChatSidebar = ({
       </div>
 
       <div className="flex-1 overflow-y-auto p-3">
+        <GroupsSection
+          groups={groups}
+          selectedGroupId={selectedGroupId}
+          busy={groupsBusy}
+          onOpen={onOpenGroup}
+          onRequestJoin={onRequestJoinGroup}
+          isSystemAdmin={isSystemAdmin}
+          onCreateGroup={onCreateGroup}
+        />
+
         <p className="mb-3 px-2 text-xs font-semibold uppercase tracking-wider text-slate-400">
           {activeTab === "conversations"
             ? "Recent conversations"

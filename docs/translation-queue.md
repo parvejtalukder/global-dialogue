@@ -273,3 +273,36 @@ Notes:
 has NOT been load-tested. Do not claim a specific capacity until an authorized
 load test is performed against real Redis + provider credentials.
 
+## Group turns (`GROUP_TURN` intent kind)
+
+Group voice→text translation reuses this pipeline via a dedicated job kind.
+
+- Intent fields: `kind:"GROUP_TURN"`, `groupId`, `turnId`, `language`,
+  `revision`, `mode` (`"live"|"final"`), `attempt`.
+- Dedupe key: `gt:<groupId>:<turnId>:<language>:<revision>:<mode>:<attempt>` — one
+  job per required (language, revision, mode); an intentional retry uses a NEW
+  `attempt` (new intent + new claim key).
+- App route (queue mode) only PERSISTS intents — it never calls a provider.
+- Worker (`processGroupIntent` in `worker-core.js`):
+  - revalidates authoritative turn state before processing (live: turn must be
+    `recording` and revision must not be stale; final: allowed after the turn
+    ends),
+  - atomic claim on `translations.<lang>.pendingKey` =
+    `<revision>:<mode>:<attempt>` (a duplicate delivery cannot claim twice),
+  - atomic commit behind the same key (a superseded/foreign attempt cannot
+    overwrite newer content; a per-language failure preserves prior readable
+    text),
+  - publishes the turn to the personal rooms of CURRENT active members only.
+- Priority: `GROUP_TURN` = 2 (between voice-final and voice-live).
+- History-language generation enqueues bounded `GROUP_TURN` (final) intents; each
+  is deduplicated by the same key, so it never re-translates existing text.
+
+### Group queue — status
+
+- Mocked coverage: `audit/groups/groups.queue.test.mjs` (intent dedupe, worker-core
+  behaviour, claim/commit guards). These prove LOGIC/CONTRACT only.
+- NOT yet validated: real Redis + MongoDB + BullMQ end-to-end, real provider
+  calls, multi-instance delivery, and browser realtime. Keep `TRANSLATION_QUEUE`
+  OFF until those integration checks pass.
+
+
