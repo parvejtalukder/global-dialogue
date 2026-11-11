@@ -24,7 +24,8 @@ const ANALYSIS = "Analyze the Request:\nThe user asks to translate a Bengali sen
 const withFetch = async (impl, run) => {
   const original = globalThis.fetch;
   globalThis.fetch = impl;
-  process.env.OPENROUTER_API_KEY = "test-key-not-a-credential";
+  process.env.AZURE_TRANSLATOR_KEY_1 = "test-key-not-a-credential";
+  process.env.AZURE_TRANSLATOR_KEY_2 = "";
   try {
     return await run();
   } finally {
@@ -39,21 +40,11 @@ const jsonResponse = (payload, { status = 200 } = {}) => ({
   text: async () => JSON.stringify(payload),
 });
 
-const sseResponse = (blocks, { status = 200 } = {}) => {
-  const encoder = new TextEncoder();
-  const body = new ReadableStream({
-    start(controller) {
-      for (const block of blocks) controller.enqueue(encoder.encode(block));
-      controller.close();
-    },
-  });
-  return {
-    ok: status >= 200 && status < 300,
+// Azure Translator success shape: [{ detectedLanguage, translations: [{ text, to }] }].
+const azureResponse = (text, { to = "en", status = 200 } = {}) =>
+  jsonResponse([{ detectedLanguage: { language: "bn", score: 1 }, translations: [{ text, to }] }], {
     status,
-    headers: { get: (name) => (name.toLowerCase() === "content-type" ? "text/event-stream" : null) },
-    body,
-  };
-};
+  });
 
 const sseData = (obj) => `data: ${JSON.stringify(obj)}\n\n`;
 
@@ -175,46 +166,40 @@ const attempt = async (run) => {
 
 test("T7: the batch path rejects commentary/reasoning/truncation even on HTTP 200", async () => {
   const commentary = await withFetch(
-    async () => jsonResponse({ choices: [{ message: { content: ANALYSIS }, finish_reason: "stop" }] }),
+    async () => azureResponse(ANALYSIS),
     () => attempt(() => translateText("আমি ভালো আছি।", "bn", "en", { mode: "final" }))
   );
   assert.equal(commentary.value, null, "HTTP 200 with commentary must not produce a translation");
   assert.equal(commentary.error.code, TRANSLATION_OUTPUT_CODES.reasoningLeak);
 
   const truncated = await withFetch(
-    async () =>
-      jsonResponse({ choices: [{ message: { content: "I am well and" }, finish_reason: "length" }] }),
+    async () => azureResponse("I am well and [truncated]"),
     () => attempt(() => translateText("আমি ভালো আছি।", "bn", "en", { mode: "final" }))
   );
   assert.equal(truncated.error.code, TRANSLATION_OUTPUT_CODES.truncated);
 
-  const reasoningOnly = await withFetch(
-    async () =>
-      jsonResponse({
-        choices: [
-          {
-            message: { content: "", reasoning: "Analyze the Request: the user wants a translation." },
-            finish_reason: "stop",
-          },
-        ],
-      }),
+  const blank = await withFetch(
+    async () => azureResponse("   "),
     () => attempt(() => translateText("আমি ভালো আছি।", "bn", "en", { mode: "final" }))
   );
-  assert.equal(reasoningOnly.error.code, TRANSLATION_OUTPUT_CODES.empty);
+  assert.equal(blank.error.code, TRANSLATION_OUTPUT_CODES.empty);
 });
 
-test("T8: the batch path returns the translation while discarding provider reasoning", async () => {
+test("T8: the batch path returns the translation and rejects an untranslated echo", async () => {
   const translated = await withFetch(
-    async () =>
-      jsonResponse({
-        choices: [
-          { message: { content: BENGALI, reasoning: "reasoning that must not leak" }, finish_reason: "stop" },
-        ],
-      }),
+    async () => azureResponse(BENGALI, { to: "bn" }),
     () => translateText("I am well.", "en", "bn")
   );
   assert.equal(translated, BENGALI);
-  assert.ok(!translated.includes("reasoning"));
+
+  // A provider that hands the SOURCE back unchanged (distinct languages, substantial length) is
+  // not a translation. The guard that protected the prompt-based provider still protects Azure.
+  const long = "The meeting is confirmed for tomorrow at five in the afternoon.";
+  const { error } = await withFetch(
+    async () => azureResponse(long, { to: "bn" }),
+    () => attempt(() => translateText(long, "en", "bn"))
+  );
+  assert.equal(error.code, TRANSLATION_OUTPUT_CODES.invalid);
 });
 
 // ---- 8. streaming path: reasoning never streamed, truncation never accepted ---------
@@ -232,16 +217,10 @@ test("T9: SSE parsing separates reasoning from content and preserves finish_reas
   assert.equal(parsed.done, true);
 });
 
-test("T10: the streaming path fails a truncated stream and never publishes reasoning", async () => {
+test("T10: the live path never publishes commentary — a rejected answer publishes nothing", async () => {
   const published = [];
   const { error } = await withFetch(
-    async () =>
-      sseResponse([
-        sseData({ choices: [{ delta: { reasoning: ANALYSIS }, finish_reason: null }] }),
-        sseData({ choices: [{ delta: { content: "I am well and" }, finish_reason: null }] }),
-        sseData({ choices: [{ delta: {}, finish_reason: "length" }] }),
-        "data: [DONE]\n\n",
-      ]),
+    async () => azureResponse(ANALYSIS),
     () =>
       attempt(() =>
         translateTextStream("আমি ভালো আছি।", "bn", "en", {
@@ -250,48 +229,42 @@ test("T10: the streaming path fails a truncated stream and never publishes reaso
         })
       )
   );
-  assert.ok(error, "a length-truncated stream must not resolve as a translation");
-  assert.equal(error.code, TRANSLATION_OUTPUT_CODES.truncated);
-  assert.ok(published.length > 0, "partial output was published progressively");
-  assert.ok(!published.join("|").includes("Analyze"), "reasoning was never published");
+  assert.ok(error, "commentary must not resolve as a translation");
+  assert.equal(error.code, TRANSLATION_OUTPUT_CODES.reasoningLeak);
+  assert.deepEqual(published, [], "a rejected answer publishes NOTHING (no partial leak)");
 });
 
-test("T11: a healthy stream resolves and excludes provider reasoning", async () => {
+test("T11: a healthy live attempt resolves and publishes the finished translation exactly once", async () => {
+  const published = [];
   const text = await withFetch(
-    async () =>
-      sseResponse([
-        sseData({ choices: [{ delta: { reasoning: "Analyze the Request: ..." }, finish_reason: null }] }),
-        sseData({ choices: [{ delta: { content: "I am " }, finish_reason: null }] }),
-        sseData({ choices: [{ delta: { content: "well." }, finish_reason: "stop" }] }),
-        "data: [DONE]\n\n",
-      ]),
-    () => translateTextStream("আমি ভালো আছি।", "bn", "en", { mode: "live" })
+    async () => azureResponse("I am well."),
+    () =>
+      translateTextStream("আমি ভালো আছি।", "bn", "en", {
+        mode: "live",
+        onDelta: (_delta, full) => published.push(full),
+      })
   );
   assert.equal(text, "I am well.");
-
-  const { error } = await withFetch(
-    async () =>
-      sseResponse([
-        sseData({ choices: [{ delta: { content: ANALYSIS }, finish_reason: "stop" }] }),
-        "data: [DONE]\n\n",
-      ]),
-    () => attempt(() => translateTextStream("আমি ভালো আছি।", "bn", "en", { mode: "live" }))
-  );
-  assert.ok(error, "a streamed analysis must fail instead of being finalized");
-  assert.equal(error.code, TRANSLATION_OUTPUT_CODES.reasoningLeak);
+  assert.deepEqual(published, ["I am well."], "the finished translation is published once");
 });
 
-// ---- 9. non-streaming response on the streaming route still falls back ------------
-test("T12: a non-SSE 200 response is reported as stream-unsupported (never as streaming)", async () => {
-  const { error } = await withFetch(
-    async () => ({
-      ok: true,
-      status: 200,
-      headers: { get: (name) => (name.toLowerCase() === "content-type" ? "application/json" : null) },
-      body: null,
-    }),
-    () => attempt(() => translateTextStream("আমি ভালো আছি।", "bn", "en", { mode: "final" }))
+// ---- 9. the live path is a SINGLE Azure request, never a faked token stream ---------
+test("T12: the live path makes exactly ONE provider request and publishes ONE update", async () => {
+  let requests = 0;
+  const published = [];
+  const text = await withFetch(
+    async () => {
+      requests += 1;
+      return azureResponse("I am well.");
+    },
+    () =>
+      translateTextStream("আমি ভালো আছি।", "bn", "en", {
+        mode: "final",
+        onDelta: (_delta, full) => published.push(full),
+      })
   );
-  assert.equal(error.code, "provider_stream_unsupported");
+  assert.equal(requests, 1, "Azure returns one complete answer: exactly one request per attempt");
+  assert.equal(text, "I am well.");
+  assert.equal(published.length, 1, "one progressive update with the whole text, never a fake token stream");
 });
 

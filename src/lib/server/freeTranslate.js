@@ -2,7 +2,7 @@
 //
 // `@vitalets/google-translate-api` talks to the (unofficial) Google translate endpoint, so
 // it needs no API key and no quota account. It is used ONLY after the primary provider
-// (OpenRouter) fails, and it NEVER hides that failure: if this also fails, or returns no
+// (Azure Translator) fails, and it NEVER hides that failure: if this also fails, or returns no
 // text, the ORIGINAL provider error is rethrown — so retry/queue semantics, error codes and
 // diagnostics behave exactly as before whenever both providers are down.
 //

@@ -47,8 +47,8 @@ const providerResponse = (status, body) => ({
   text: async () => JSON.stringify(body),
   headers: { get: () => null },
 });
-const providerText = (content, finishReason = "stop") =>
-  providerResponse(200, { choices: [{ message: { content }, finish_reason: finishReason }] });
+// Azure-shaped success answer: [{ translations: [{ text, to }] }].
+const providerText = (content) => providerResponse(200, [{ translations: [{ text: content, to: "bn" }] }]);
 
 // Runs `body` with the provider and the free translator stubbed, collecting free calls.
 const withStubs = async ({ provider, free, gate = "1", apiKey = "test-key" }, body) => {
@@ -59,7 +59,10 @@ const withStubs = async ({ provider, free, gate = "1", apiKey = "test-key" }, bo
     freeCalls.push(request);
     return typeof free === "function" ? free(request) : { text: `FREE[${request.to}]:${request.text}` };
   };
-  setEnv("OPENROUTER_API_KEY", apiKey);
+  setEnv("AZURE_TRANSLATOR_KEY_1", apiKey);
+  // KEY_2 is the documented fallback for KEY_1, so a hermetic test must clear BOTH (otherwise a
+  // developer's real second key would silently satisfy the "no key" case).
+  setEnv("AZURE_TRANSLATOR_KEY_2", null);
   setEnv("TRANSLATE_FREE_FALLBACK", gate);
   try {
     return await body(freeCalls);
@@ -116,7 +119,7 @@ test("F4: empty / truncated / malformed provider output is rescued (no silent em
   await withStubs({ provider: async () => providerText("") }, async () => {
     assert.equal(await translateText("hello", "en", "bn"), "FREE[bn]:hello", "provider_empty falls back");
   });
-  await withStubs({ provider: async () => providerText("partial", "length") }, async () => {
+  await withStubs({ provider: async () => providerText("partial [truncated]") }, async () => {
     assert.equal(await translateText("hello", "en", "bn"), "FREE[bn]:hello", "provider_truncated falls back");
   });
   await withStubs(

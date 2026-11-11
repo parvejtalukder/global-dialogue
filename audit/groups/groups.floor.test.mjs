@@ -51,6 +51,12 @@ const main = async () => {
   ok("a non-holder cannot start recording (403)", await expectStatus(() => svc.startRecording({ actor: other, groupId: gid, turnId, sessionId: "s-other" }), 403));
   const started = await svc.startRecording({ actor: holder, groupId: gid, turnId, sessionId: "s1" });
   ok("holder starts recording; state flips to recording", started.turn.state === "recording");
+  // The CREATE response is the contract the client depends on for EVERY later call: it stores
+  // `data.turn.turnId` and addresses PATCH/heartbeat/finalize/interrupt with it verbatim.
+  ok(
+    "the create response carries the authoritative turn id (client-facing contract)",
+    String(started.turn.turnId) === String(turnId) && String(started.floor.turnId) === String(turnId)
+  );
   ok("a second device/session on the same turn is rejected (409)", await expectStatus(() => svc.startRecording({ actor: holder, groupId: gid, turnId, sessionId: "s2" }), 409));
   ok("same session restart is idempotent", (await svc.startRecording({ actor: holder, groupId: gid, turnId, sessionId: "s1" })).turn.state === "recording");
 

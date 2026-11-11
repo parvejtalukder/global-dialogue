@@ -35,6 +35,22 @@ const MAX_RULES = 4000;
 const MAX_TRANSCRIPT = 4000;
 const oid = (v) => new ObjectId(String(v));
 
+// Turn ids are stored as NUMBERS (the per-group monotonic counter in `counters`), but they
+// arrive from a URL PATH (`/groups/[id]/turns/[turnId]`) as STRINGS, and MongoDB compares
+// types strictly. An unnormalized id therefore matches NOTHING, which surfaces as:
+// heartbeat -> 403 ("This speaking turn is no longer active."), snapshot/finalize -> 404,
+// end/transfer -> 409, and interrupt -> a SILENT no-op (the floor is never released).
+// Normalize every EXTERNALLY supplied turn id at the entry of the function that queries by
+// it. Non-numeric ids (a caller-supplied legacy id) pass through untouched.
+const toTurnId = (value) => {
+  if (typeof value === "number") return value;
+  if (typeof value !== "string") return value;
+  const text = value.trim();
+  if (!text) return value;
+  const num = Number(text);
+  return Number.isFinite(num) ? num : value;
+};
+
 export const publicGroup = (group, { membership = null, joinRequest = null } = {}) => ({
   _id: String(group._id),
   name: group.name,
@@ -623,6 +639,9 @@ export const createGroupService = ({
   };
 
   async function finalizeTurnInternal({ groupId, turnId, reason }) {
+    // Internal callers pass the stored (numeric) id, but this also runs from externally
+    // supplied ids (end/transfer/interrupt), so it normalizes the same way.
+    turnId = toTurnId(turnId);
     const turns = await col("group_turns");
     const finalized = await turns.findOneAndUpdate(
       { groupId: oid(groupId), turnId, state: TURN_STATE.RECORDING },
@@ -690,6 +709,7 @@ export const createGroupService = ({
   }
 
   async function endTurn({ actor, groupId, turnId }) {
+    turnId = toTurnId(turnId); // URL-path turn ids are strings; the stored id is a number
     await requireGroupAdmin(groupId, actor);
     const gid = oid(groupId);
     const current = await (await col("groups")).findOne({ _id: gid });
@@ -713,6 +733,7 @@ export const createGroupService = ({
 
 
   async function transferFloor({ actor, groupId, turnId, toUserId }) {
+    turnId = toTurnId(turnId); // URL-path turn ids are strings; the stored id is a number
     await requireGroupAdmin(groupId, actor);
     const gid = oid(groupId);
     const targetId = oid(toUserId);
@@ -901,6 +922,7 @@ export const createGroupService = ({
 
   // ---- speaking turn lifecycle (server-authoritative) ----
   async function startRecording({ actor, groupId, turnId, sessionId }) {
+    turnId = toTurnId(turnId); // URL-path turn ids are strings; the stored id is a number
     await requireParticipation(groupId, actor);
     const gid = oid(groupId);
     const groups = await col("groups");
@@ -972,6 +994,7 @@ export const createGroupService = ({
   // brief silence is never mistaken for a disconnect. It renews ONLY the current
   // authorized turn/session; revoked/removed/transferred members get 403.
   async function heartbeat({ actor, groupId, turnId, sessionId }) {
+    turnId = toTurnId(turnId); // URL-path turn ids are strings; the stored id is a number
     await requireParticipation(groupId, actor);
     // A heartbeat is the most frequent signal: use it to release an over-time turn,
     // and refuse to renew a lease for a turn that just hit its duration cap.
@@ -1002,6 +1025,7 @@ export const createGroupService = ({
   }
 
   async function snapshot({ actor, groupId, turnId, sessionId, revision, originalText }) {
+    turnId = toTurnId(turnId); // URL-path turn ids are strings; the stored id is a number
     await requireParticipation(groupId, actor);
     // Time-limit guard: an over-time turn is released BEFORE any content is written.
     if (await enforceTurnDeadline(groupId)) {
@@ -1057,6 +1081,7 @@ export const createGroupService = ({
 
 
   async function finalizeTurn({ actor, groupId, turnId, sessionId, revision, originalText }) {
+    turnId = toTurnId(turnId); // URL-path turn ids are strings; the stored id is a number
     await requireParticipation(groupId, actor);
     // The cap wins over a late finalize: the turn was already finalized as over-time.
     if (await enforceTurnDeadline(groupId)) {
@@ -1101,6 +1126,7 @@ export const createGroupService = ({
   }
 
   async function interruptTurn({ actor, groupId, turnId }) {
+    turnId = toTurnId(turnId); // URL-path turn ids are strings; the stored id is a number
     const gid = oid(groupId);
     const membership = await getMembership(gid, actor._id);
     const group = await (await col("groups")).findOne({ _id: gid });

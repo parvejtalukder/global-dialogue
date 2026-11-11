@@ -476,16 +476,32 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
     try {
       // Explicit "start recording": the server creates the turn ONLY for the
       // member who actually holds the floor (server-authoritative; single speaker).
-      await apiFetch(`/groups/${id}/turns`, {
+      // The REQUEST carries our view of the floor (that is the CAS the server validates),
+      // but the AUTHORITATIVE turn id is the one the server RETURNS: `activeTurnRef` feeds
+      // every later PATCH / heartbeat / finalize / interrupt URL, and a re-granted or
+      // re-created turn can carry a different id than our possibly-stale `floor` copy.
+      const started = await apiFetch(`/groups/${id}/turns`, {
         method: "POST",
         body: JSON.stringify({ turnId: floor?.turnId, sessionId }),
       });
-      if (!isCurrentSession(gen, voiceGenRef.current)) {
-        // Superseded during the await -> clean up, do NOT start the mic.
-        await apiFetch(`/groups/${id}/turns/${floor?.turnId}/interrupt`, { method: "POST" }).catch(() => {});
+      const createdTurnId =
+        started?.data?.turn?.turnId ??
+        started?.data?.floor?.turnId ??
+        floor?.turnId ??
+        null;
+      if (createdTurnId == null) {
+        // Never address an UNKNOWN turn: `/turns/null` endpoints would fail and the mic
+        // would record into nothing. Surface the failure instead of starting unusable.
+        setError("The server did not return a turn id. Please start speaking again.");
+        recordVoiceEvent("group_start_failed", "turn_id_missing", { active: false });
         return;
       }
-      activeTurnRef.current = floor?.turnId;
+      if (!isCurrentSession(gen, voiceGenRef.current)) {
+        // Superseded during the await -> clean up, do NOT start the mic.
+        await apiFetch(`/groups/${id}/turns/${createdTurnId}/interrupt`, { method: "POST" }).catch(() => {});
+        return;
+      }
+      activeTurnRef.current = createdTurnId;
       revRef.current = 0;
       finalsRef.current = "";
       interimRef.current = "";
@@ -685,12 +701,19 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
   useEffect(() => {
     if (!speaking) return undefined;
     const id = groupIdRef.current;
-    const turnId = activeTurnRef.current;
-    if (!id || turnId == null) return undefined;
+    if (!id || activeTurnRef.current == null) return undefined;
     const send = () => {
+      // The turn id and the session id are assigned TOGETHER when the server accepts the
+      // turn, and the server verifies the (turn, session) PAIR. Read both at send time, so a
+      // tick can never combine one turn's id with another turn's session — which the server
+      // would (correctly) refuse with 403
+      // "This speaking turn is no longer active."
+      const turnId = activeTurnRef.current;
+      const sessionId = sessionRef.current;
+      if (groupIdRef.current !== id || turnId == null || !sessionId) return;
       void apiFetch(`/groups/${id}/turns/${turnId}/heartbeat`, {
         method: "POST",
-        body: JSON.stringify({ sessionId: sessionRef.current }),
+        body: JSON.stringify({ sessionId }),
       }).catch(() => {});
     };
     const timer = setInterval(send, 7000);

@@ -123,7 +123,7 @@ injected streaming provider and a fake Socket.IO server. New suite:
 
 - Verified with a **mocked** DB, a fake streaming provider and a fake Socket.IO
   server — no real browser microphone, no real WebSocket connection, no live
-  OpenRouter call, no real MongoDB.
+  Azure Translator call, no real MongoDB.
 - "Sentence by sentence" has two mechanisms: the **fragment stream**
   (`liveTranslationDelta`, cumulative text + completion marker) for the newest
   revision, and **per-sentence `segments[]`**, which the browser only reaches via

@@ -12,7 +12,7 @@ with real-time messaging served by a custom Next.js server.
 - Firebase Authentication (client SDK + Firebase Admin)
 - MongoDB (official driver)
 - Cloudinary (profile photo uploads)
-- OpenRouter (message translation)
+- Azure Translator (message translation)
 - Socket.IO (real-time messaging) — hosted alongside Next.js
 - Tailwind CSS v4 + daisyUI + shadcn UI
 
@@ -59,7 +59,7 @@ and response shapes.
 - `firebase-admin.js` — lazily initialised Firebase Admin Auth
 - `auth.js` — `verifyFirebaseToken` (the former Express middleware)
 - `cloudinary.js` — Cloudinary client
-- `translate.js` — OpenRouter translation service
+- `translate.js` — Azure Translator translation service
 - `socket.js` — access to the shared Socket.IO instance
 - `http.js` — `ApiError` + JSON/error response helpers
 
@@ -78,10 +78,12 @@ Configuration lives in `.env` (see the file for the full list). Notable keys:
 - `MONGODB_URI`, `DB_NAME` — MongoDB
 - `GOOGLE_APPLICATION_CREDENTIALS=./serviceAccountKey.json` — Firebase Admin
 - `CLOUDINARY_*` — image uploads
-- `OPENROUTER_API_KEY` — translation (primary provider)
+- `AZURE_TRANSLATOR_KEY_1` — translation (primary provider); `AZURE_TRANSLATOR_KEY_2` is used
+  automatically when KEY_1 is empty, and `AZURE_TRANSLATOR_REGION` (+ optional
+  `AZURE_TRANSLATOR_ENDPOINT`) configure a regional or sovereign-cloud resource
 - `TRANSLATE_FREE_FALLBACK` — **free, key-less translation fallback** (default on):
-  when OpenRouter fails with no key / HTTP error / rate limit / timeout / empty or
-  truncated output, `translateText` retries through `@vitalets/google-translate-api` and
+  when Azure fails with a missing key, HTTP error, rate limit/quota, timeout or an
+  unusable answer, `translateText` retries through `@vitalets/google-translate-api` and
   returns its text. If that also fails, the ORIGINAL provider error is rethrown, so queue
   retries and `provider_*` diagnostics are unchanged. Set `0` to disable.
 - `NEXT_PUBLIC_FB_*` — Firebase client config

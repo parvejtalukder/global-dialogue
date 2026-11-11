@@ -25,7 +25,7 @@ const jsonResp = (status, body) => ({
   text: async () => JSON.stringify(body),
   headers: { get: () => null },
 });
-process.env.OPENROUTER_API_KEY = "test-key";
+process.env.AZURE_TRANSLATOR_KEY_1 = "test-key";
 
 const run = async () => {
   const args = ["hello world", "en", "bn"];
@@ -38,7 +38,7 @@ const run = async () => {
     }
   };
 
-  setFetch(async () => jsonResp(429, { error: { message: "rate limit" } }));
+  setFetch(async () => jsonResp(429, { error: { code: 429001, message: "rate limit" } }));
   await expectCode("rate limit -> provider_rate_limit", "provider_rate_limit");
 
   setFetch(async () => {
@@ -48,11 +48,16 @@ const run = async () => {
   });
   await expectCode("timeout -> provider_timeout", "provider_timeout");
 
-  setFetch(async () => jsonResp(200, { choices: [{ message: { content: "" }, finish_reason: "stop" }] }));
+  setFetch(async () => jsonResp(200, [{ translations: [{ text: "", to: "bn" }] }]));
   await expectCode("empty output -> provider_empty", "provider_empty");
 
-  setFetch(async () => jsonResp(200, { choices: [{ message: { content: "partial" }, finish_reason: "length" }] }));
-  await expectCode("truncated output -> provider_truncated", "provider_truncated");
+  setFetch(async () =>
+    jsonResp(200, [{ translations: [{ text: "I am well and [truncated]", to: "bn" }] }])
+  );
+  await expectCode("truncation marker -> provider_truncated", "provider_truncated");
+
+  setFetch(async () => jsonResp(401, { error: { code: 401000, message: "invalid key" } }));
+  await expectCode("bad credentials -> provider_http", "provider_http");
 
   setFetch(async () => ({ ok: true, status: 200, text: async () => "not json", headers: { get: () => null } }));
   await expectCode("malformed output -> provider_malformed", "provider_malformed");
