@@ -54,9 +54,24 @@ const dispatch = async ({ method, path, actor, body, request, query = {} }) => {
 
   if (section === "hands") {
     if (method === "GET") return { data: { hands: await svc.listHands({ actor, groupId }) } };
-    if (method === "POST") return { data: await svc.raiseHand({ actor, groupId }) };
-    if (method === "DELETE") return { data: await svc.lowerHand({ actor, groupId }) };
+    // POST /hands            -> raise my own hand
+    // POST /hands/clear      -> ADMIN: clear the whole queue
+    if (method === "POST") {
+      if (rest[0] === "clear") return { data: await svc.clearHands({ actor, groupId }) };
+      return { data: await svc.raiseHand({ actor, groupId }) };
+    }
+    // DELETE /hands          -> lower my own hand
+    // DELETE /hands/<userId> -> ADMIN: drop another member from the queue
+    if (method === "DELETE") {
+      if (rest[0]) return { data: await svc.lowerHandOf({ actor, groupId, userId: rest[0] }) };
+      return { data: await svc.lowerHand({ actor, groupId }) };
+    }
     throw new ApiError(405, "Method not allowed.");
+  }
+
+  // ADMIN: per-turn duration cap (0 = off), clamped server-side.
+  if (section === "turn-limit" && method === "POST") {
+    return { data: await svc.setTurnLimit({ actor, groupId, turnLimitMs: body.turnLimitMs }) };
   }
 
   if (section === "floor") {

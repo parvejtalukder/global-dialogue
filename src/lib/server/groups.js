@@ -22,6 +22,12 @@ export const REQUEST_STATE = { PENDING: "pending", APPROVED: "approved", REJECTE
 // Speaking lease / heartbeat bounds.
 export const GROUP_START_DEADLINE_MS = 20000; // granted-but-not-started auto-release
 export const GROUP_HEARTBEAT_MS = 15000; // explicit recording heartbeat interval
+// Per-turn duration cap (moderation bound). `0` disables the cap. A recording turn
+// that passes its deadline is auto-finalized and released by the next touching
+// request — the app has no background scheduler, so expiry is LAZY.
+export const TURN_LIMIT_MIN_MS = 15000; // 15 s
+export const TURN_LIMIT_MAX_MS = 1800000; // 30 min
+export const TURN_LIMIT_OFF = 0;
 
 const MAX_NAME = 80;
 const MAX_DESC = 500;
@@ -36,6 +42,7 @@ export const publicGroup = (group, { membership = null, joinRequest = null } = {
   rules: group.rules || "",
   imageUrl: group.imageUrl || null,
   memberCount: group.memberCount || 0,
+  turnLimitMs: Number(group.turnLimitMs) || 0,
   membership: membership && membership.status === "active" ? membership.role : null,
   joinRequestStatus: joinRequest ? joinRequest.status : null,
   createdAt: group.createdAt,
@@ -59,6 +66,9 @@ export const publicTurn = (turn) => ({
   state: turn.state,
   transcript: turn.transcript,
   translations: turn.translations || {},
+  startedAt: turn.startedAt || null,
+  turnDeadlineAt: turn.turnDeadlineAt || null,
+  finalizeReason: turn.finalizeReason || null,
   createdAt: turn.createdAt,
   updatedAt: turn.updatedAt,
 });
@@ -74,8 +84,9 @@ export const publicFloor = (floor) =>
         sessionId: floor.sessionId || null,
         grantDeadlineAt: floor.grantDeadlineAt || null,
         leaseExpiresAt: floor.leaseExpiresAt || null,
+        turnDeadlineAt: floor.turnDeadlineAt || null,
       }
-    : { turnId: null, speakerId: null, state: FLOOR.IDLE, grantedBy: null, grantedAt: null, sessionId: null, grantDeadlineAt: null, leaseExpiresAt: null };
+    : { turnId: null, speakerId: null, state: FLOOR.IDLE, grantedBy: null, grantedAt: null, sessionId: null, grantDeadlineAt: null, leaseExpiresAt: null, turnDeadlineAt: null };
 
 export const createGroupService = ({
   getDB,
@@ -200,6 +211,7 @@ export const createGroupService = ({
       imageUrl: imageUrl || null,
       createdBy: actor._id,
       memberCount: 1,
+      turnLimitMs: TURN_LIMIT_OFF,
       floor: { turnId: null, speakerId: null, state: FLOOR.IDLE, grantedBy: null, grantedAt: null, sessionId: null },
       createdAt: ts,
       updatedAt: ts,
@@ -247,6 +259,9 @@ export const createGroupService = ({
   }
 
   async function getGroup({ actor, groupId }) {
+    // Opening/refreshing the room heals an over-time turn (lazy expiry), so the
+    // moderator and every reader see the released floor immediately.
+    await enforceTurnDeadline(groupId);
     const groups = await col("groups");
     const group = await groups.findOne({ _id: oid(groupId) });
     if (!group) throw new ApiError(404, "Group not found.");
@@ -325,6 +340,30 @@ export const createGroupService = ({
       emit(`group:${groupId}`, "groupHands", { groupId: String(groupId) });
     }
     return Boolean(released);
+  };
+
+  // Configured per-turn cap in ms (0 = disabled), clamped to the moderation bounds.
+  const turnLimitOf = (group) => {
+    const value = Number(group?.turnLimitMs);
+    if (!Number.isFinite(value) || value <= 0) return TURN_LIMIT_OFF;
+    return Math.max(TURN_LIMIT_MIN_MS, Math.min(value, TURN_LIMIT_MAX_MS));
+  };
+
+  // LAZY expiry of the per-turn duration cap. The app has no background scheduler,
+  // so ANY touching request (transcript snapshot, heartbeat, finalize, raise hand,
+  // floor grant, opening the room, an explicit sweep) releases an over-time turn:
+  // its already-accepted content is finalized with reason "time_limit", the floor is
+  // cleared, the speaker's hand is lowered and `groupFloor` is emitted — which is
+  // exactly the event that makes the speaker's client stop its microphone.
+  // Returns true only for the call that performed the release (idempotent).
+  const enforceTurnDeadline = async (groupId, atMs) => {
+    const gid = toObjectId(groupId);
+    const at = atMs ?? now().getTime();
+    const floor = (await (await col("groups")).findOne({ _id: gid }))?.floor;
+    if (!floor || floor.state !== FLOOR.RECORDING || floor.turnId == null) return false;
+    const deadline = floor.turnDeadlineAt ? new Date(floor.turnDeadlineAt).getTime() : null;
+    if (deadline == null || deadline > at) return false;
+    return releaseFloorIfSpeaker(gid, floor.speakerId, "time_limit");
   };
 
   // ---- join requests ----
@@ -477,6 +516,9 @@ export const createGroupService = ({
     const gid = oid(groupId);
     await requireParticipation(groupId, actor);
     enforceLimit("hand", actor, groupId);
+    // Heal the room on any activity: an over-time speaker is released before the
+    // queue is read, so a member is never queued behind a stalled turn.
+    await enforceTurnDeadline(groupId);
     const group = await (await col("groups")).findOne({ _id: gid });
     if (group?.floor?.speakerId && String(group.floor.speakerId) === String(actor._id)) {
       return { raised: false, reason: "already_speaking" };
@@ -512,6 +554,80 @@ export const createGroupService = ({
     await requireParticipation(groupId, actor);
     const { hands } = await getGroup({ actor, groupId });
     return hands;
+  }
+
+  // ---- admin hand-queue overrides (group admins + system admins) ----
+  // A moderator can drop a queued member WITHOUT seating them. The current speaker
+  // has no hand row (grantFloor consumes it), and that case is rejected explicitly
+  // so the moderator is pointed at "End turn" instead of a silent no-op.
+  async function lowerHandOf({ actor, groupId, userId }) {
+    await requireGroupAdmin(groupId, actor);
+    if (!ObjectId.isValid(String(userId))) throw new ApiError(400, "Invalid member id.");
+    enforceLimit("floor", actor, groupId);
+    const gid = oid(groupId);
+    const targetId = oid(userId);
+    const floor = (await (await col("groups")).findOne({ _id: gid }))?.floor;
+    if (floor?.speakerId && String(floor.speakerId) === String(targetId)) {
+      throw new ApiError(400, "That member holds the floor. End their turn instead.");
+    }
+    const res = await (await col("group_hands")).deleteOne({ groupId: gid, userId: targetId });
+    const removed = (res?.deletedCount ?? 0) > 0;
+    if (removed) emit(`group:${groupId}`, "groupHands", { groupId: String(groupId) });
+    return { removed, userId: String(targetId) };
+  }
+
+  // Clear the whole speaker queue (never the floor itself).
+  async function clearHands({ actor, groupId }) {
+    await requireGroupAdmin(groupId, actor);
+    enforceLimit("floor", actor, groupId);
+    const gid = oid(groupId);
+    const res = await (await col("group_hands")).deleteMany({ groupId: gid });
+    const removed = Number(res?.deletedCount) || 0;
+    if (removed > 0) emit(`group:${groupId}`, "groupHands", { groupId: String(groupId) });
+    return { removed };
+  }
+
+  // Per-turn duration cap. Group admins own it (it governs the floor, like
+  // grant/end/transfer); 0 turns the cap off. Always clamped to the bounds so a
+  // moderator cannot configure a cap shorter than a single heartbeat interval.
+  //
+  // A NEW cap applies to the NEXT turn (nobody is cut off mid-sentence), but turning
+  // the cap OFF also clears a RUNNING deadline — "remove the limit" must unblock the
+  // current speaker immediately.
+  async function setTurnLimit({ actor, groupId, turnLimitMs }) {
+    await requireGroupAdmin(groupId, actor);
+    const raw = Number(turnLimitMs);
+    if (!Number.isFinite(raw) || raw < 0) throw new ApiError(400, "A valid turn time limit is required.");
+    const value = raw <= 0 ? TURN_LIMIT_OFF : Math.max(TURN_LIMIT_MIN_MS, Math.min(raw, TURN_LIMIT_MAX_MS));
+    const gid = oid(groupId);
+    const ts = now();
+    const groups = await col("groups");
+    const updated = await groups.findOneAndUpdate(
+      { _id: gid },
+      {
+        $set: {
+          turnLimitMs: value,
+          updatedAt: ts,
+          ...(value === TURN_LIMIT_OFF ? { "floor.turnDeadlineAt": null } : {}),
+        },
+      },
+      { returnDocument: "after" }
+    );
+    if (!updated) throw new ApiError(404, "Group not found.");
+    if (value === TURN_LIMIT_OFF) {
+      await (await col("group_turns")).findOneAndUpdate(
+        { groupId: gid, state: TURN_STATE.RECORDING },
+        { $set: { turnDeadlineAt: null, updatedAt: ts } },
+        { returnDocument: "after" }
+      );
+    }
+    emit(`group:${groupId}`, "groupFloor", {
+      groupId: String(groupId),
+      floor: publicFloor(updated.floor),
+      turnLimitMs: value,
+      reason: "turn_limit",
+    });
+    return { turnLimitMs: value };
   }
 
   // ---- floor (server-authoritative, monotonic turn ids) ----
@@ -552,6 +668,9 @@ export const createGroupService = ({
   async function grantFloor({ actor, groupId, userId }) {
     await requireGroupAdmin(groupId, actor);
     enforceLimit("floor", actor, groupId);
+    // An over-time speaker is released FIRST, otherwise "someone already has the
+    // floor" would block the moderator from seating the next speaker.
+    await enforceTurnDeadline(groupId);
     const gid = oid(groupId);
     const targetId = oid(userId);
     if (!(await isParticipant(gid, targetId))) throw new ApiError(404, "Participant not found.");
@@ -700,6 +819,14 @@ export const createGroupService = ({
       await finalizeTurnInternal({ groupId, turnId: turn.turnId, reason: "lease_expired" });
       released += 1;
     }
+
+    // 3. recording turns past their configured duration cap (the same lazy policy,
+    //    driven explicitly). `releaseFloorIfSpeaker` finalizes with "time_limit".
+    for (const turn of active) {
+      const deadline = turn.turnDeadlineAt ? new Date(turn.turnDeadlineAt).getTime() : null;
+      if (deadline == null || deadline >= at) continue;
+      if (await releaseFloorIfSpeaker(gid, turn.speakerId, "time_limit")) released += 1;
+    }
     return released;
   }
 
@@ -814,10 +941,21 @@ export const createGroupService = ({
       throw new ApiError(409, "The start deadline for this turn has passed.");
     }
     const leaseExpiresAt = new Date(ts.getTime() + GROUP_HEARTBEAT_MS);
+    // Optional per-turn duration cap (0 = off). The deadline is FIXED when the
+    // recording actually starts, so renewing the lease (or re-claiming the same
+    // session from another device) can never extend the turn.
+    const limitMs = turnLimitOf(group);
+    const resuming = floor.state === FLOOR.RECORDING && floor.turnDeadlineAt;
+    const turnDeadlineAt =
+      limitMs > TURN_LIMIT_OFF
+        ? resuming
+          ? new Date(floor.turnDeadlineAt)
+          : new Date(ts.getTime() + limitMs)
+        : null;
     // One active recording session per turn, across devices.
     let claimed = await groups.findOneAndUpdate(
       { _id: gid, "floor.turnId": turnId, "floor.speakerId": actor._id, "floor.state": FLOOR.GRANTED },
-      { $set: { "floor.state": FLOOR.RECORDING, "floor.sessionId": sessionId, "floor.leaseExpiresAt": leaseExpiresAt, updatedAt: ts } },
+      { $set: { "floor.state": FLOOR.RECORDING, "floor.sessionId": sessionId, "floor.leaseExpiresAt": leaseExpiresAt, "floor.turnDeadlineAt": turnDeadlineAt, updatedAt: ts } },
       { returnDocument: "after" }
     );
     if (!claimed) {
@@ -840,9 +978,10 @@ export const createGroupService = ({
           speakerLanguage: (actor.language || "").trim().toLowerCase() || null,
           transcript: { originalText: "", revision: 0, transcriptRevision: 0 },
           translations: {},
+          startedAt: ts,
           createdAt: ts,
         },
-        $set: { state: TURN_STATE.RECORDING, sessionId, updatedAt: ts, leaseExpiresAt },
+        $set: { state: TURN_STATE.RECORDING, sessionId, updatedAt: ts, leaseExpiresAt, turnDeadlineAt },
       },
       { upsert: true, returnDocument: "after" }
     );
@@ -855,6 +994,11 @@ export const createGroupService = ({
   // authorized turn/session; revoked/removed/transferred members get 403.
   async function heartbeat({ actor, groupId, turnId, sessionId }) {
     await requireParticipation(groupId, actor);
+    // A heartbeat is the most frequent signal: use it to release an over-time turn,
+    // and refuse to renew a lease for a turn that just hit its duration cap.
+    if (await enforceTurnDeadline(groupId)) {
+      throw new ApiError(409, "The time limit for this turn has been reached.");
+    }
     const gid = oid(groupId);
     const ts = now();
     const leaseExpiresAt = new Date(ts.getTime() + GROUP_HEARTBEAT_MS);
@@ -881,6 +1025,10 @@ export const createGroupService = ({
   async function snapshot({ actor, groupId, turnId, sessionId, revision, originalText }) {
     await requireParticipation(groupId, actor);
     enforceLimit("update", actor, groupId);
+    // Time-limit guard: an over-time turn is released BEFORE any content is written.
+    if (await enforceTurnDeadline(groupId)) {
+      throw new ApiError(409, "The time limit for this turn has been reached.");
+    }
     const gid = oid(groupId);
     const text = String(originalText || "").slice(0, MAX_TRANSCRIPT);
     // Revocation check: the floor must still be THIS turn, owned by THIS speaker,
@@ -933,6 +1081,10 @@ export const createGroupService = ({
   async function finalizeTurn({ actor, groupId, turnId, sessionId, revision, originalText }) {
     await requireParticipation(groupId, actor);
     enforceLimit("update", actor, groupId);
+    // The cap wins over a late finalize: the turn was already finalized as over-time.
+    if (await enforceTurnDeadline(groupId)) {
+      throw new ApiError(409, "The time limit for this turn has been reached.");
+    }
     const gid = oid(groupId);
     const groups = await col("groups");
     const floor = (await groups.findOne({ _id: gid }))?.floor;
@@ -1104,6 +1256,9 @@ export const createGroupService = ({
     leaveGroup,
     raiseHand,
     lowerHand,
+    lowerHandOf,
+    clearHands,
+    setTurnLimit,
     listHands,
     grantFloor,
     endTurn,

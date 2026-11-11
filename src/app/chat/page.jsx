@@ -114,7 +114,9 @@ const Chat = () => {
               isAdmin={groups.isAdmin}
               isSystemAdmin={isSystemAdmin}
               currentUserId={groups.currentUserId}
-              currentLanguage={dbUser?.language}
+              readerLanguage={groups.readerLanguage}
+              languageBusy={groups.languageBusy}
+              languageNotice={groups.languageNotice}
               speakerStatus={groups.speakerStatus}
               speaking={groups.speaking}
               busy={groups.busy}
@@ -131,6 +133,9 @@ const Chat = () => {
               onRemove={groups.removeMember}
               onAssignAdmin={groups.assignAdmin}
               onDecide={groups.decideJoinRequest}
+              onRemoveHand={groups.removeHand}
+              onClearHands={groups.clearHands}
+              onSetTurnLimit={groups.setTurnLimit}
               connectionStatus={groups.connectionStatus}
               recovered={groups.recovered}
             />

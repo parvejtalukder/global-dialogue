@@ -4,6 +4,17 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import apiFetch from "@/utils/apiFetch";
 import { mergeTurns } from "@/lib/client/groupReducer";
 import { applyJoinRequested, beginRequest, canOpenGroup, endRequest, resolveGroupId } from "@/lib/client/groupActions";
+import {
+  READER_HISTORY_LIMIT,
+  READER_HISTORY_MAX_PAGES,
+  hasHistoryToPrepare,
+  historyLanguageRequest,
+  nextHistoryPage,
+  normalizeLanguage,
+  readerLanguageNotice,
+  resolveReaderLanguage,
+  shouldRequestHistory,
+} from "@/lib/client/groupLanguage";
 import { toSpeechLocale } from "@/lib/speech/languages";
 import {
   classifySpeechError,
@@ -39,6 +50,12 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
   const [busy, setBusy] = useState(false);
   const [speaking, setSpeaking] = useState(false);
   const [speakerStatus, setSpeakerStatus] = useState("idle"); // idle|waiting|recording|finalizing
+  // Reader language: what THIS member reads the room in. LOCKED to the saved profile
+  // language (users.language) — the room offers no manual selector — and re-locked by
+  // the effect below whenever the profile language changes.
+  const [readerLanguage, setReaderLanguage] = useState("");
+  const [languageBusy, setLanguageBusy] = useState(false);
+  const [languageNotice, setLanguageNotice] = useState("");
 
   const groupIdRef = useRef("");
   const sessionRef = useRef("");
@@ -52,6 +69,11 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
   const voiceWatchdogRef = useRef(null);
   const turnsRef = useRef([]);
   const requestingRef = useRef([]);
+  // Mirror of the reading language for stale-proof async checks, plus a run counter so a
+  // superseded backfill (a newer one, or a group change) can never publish a notice or
+  // clear the busy flag of a newer run.
+  const readerLanguageRef = useRef("");
+  const languageRunRef = useRef(0);
 
   const gid = selected?._id;
   const isAdmin = detail?.group?.membership === "groupAdmin" || adminUser;
@@ -84,8 +106,93 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
 
   const refreshTurns = useCallback(async (groupId) => {
     const res = await apiFetch(`/groups/${groupId}/turns`);
-    setTurns((prev) => mergeTurns(prev, res.data?.turns ?? []));
+    const loaded = res.data?.turns ?? [];
+    setTurns((prev) => mergeTurns(prev, loaded));
+    // Returned so a caller can decide whether a backfill has anything to do BEFORE
+    // spending a request on it (an empty room has no history to prepare).
+    return loaded;
   }, []);
+
+  // Reader-language preparation. There is no manual switch any more: the language IS
+  // the member's profile language, so this runs on room open and whenever the profile
+  // language changes. The server generates the missing translations for the newest
+  // FINAL turns, then the transcript is re-fetched with a MERGE — never a replace — so
+  // live `groupTurn` events that arrived meanwhile, the other languages already held in
+  // state, and the reconnect cursor (derived from the newest turn) all survive. A
+  // language that is already complete is a no-op, and so is a room with no finalized
+  // history to prepare.
+  const prepareReaderHistory = useCallback(
+    async ({ groupId, language, previous, turns } = {}) => {
+      const id = groupId || groupIdRef.current;
+      const next = normalizeLanguage(language);
+      const before = previous == null ? readerLanguageRef.current : normalizeLanguage(previous);
+      // Cheapest and most decisive guard first: with no finalized turn there is nothing
+      // to prepare, so no request is made and the strict `history` rate limit (5/min) is
+      // left untouched for rooms that actually have history.
+      if (!hasHistoryToPrepare({ turns })) {
+        return { ok: true, skipped: true, generated: 0, reason: "no_history" };
+      }
+      if (!shouldRequestHistory({ groupId: id, language: next, previous: before })) {
+        return { ok: true, skipped: true, generated: 0 };
+      }
+      languageRunRef.current += 1;
+      const run = languageRunRef.current;
+      const superseded = () => languageRunRef.current !== run || readerLanguageRef.current !== next;
+      setLanguageBusy(true);
+      setLanguageNotice("");
+      try {
+        let generated = 0;
+        for (let page = 0; page < READER_HISTORY_MAX_PAGES; page += 1) {
+          if (superseded()) break;
+          const request = historyLanguageRequest({ groupId: id, language: next, limit: READER_HISTORY_LIMIT });
+          const res = await apiFetch(request.path, { method: request.method, body: request.body });
+          const made = Number(res?.data?.generated) || 0;
+          generated += made;
+          if (!nextHistoryPage({ generated: made, limit: READER_HISTORY_LIMIT, page })) break;
+        }
+        if (superseded()) return { ok: true, generated, superseded: true };
+        await refreshTurns(id);
+        setLanguageNotice(readerLanguageNotice({ generated, language: next }));
+        return { ok: true, generated };
+      } catch (err) {
+        // Non-fatal by design: the member still reads the source text of turns that
+        // have no translation yet, and realtime traffic is untouched.
+        if (!superseded()) setLanguageNotice(err?.message || "Could not prepare translations for your language.");
+        return { ok: false, error: err };
+      } finally {
+        if (!superseded()) setLanguageBusy(false);
+      }
+    },
+    [refreshTurns]
+  );
+
+  // The member's reading language, derived from the DB profile on every render: with no
+  // selector in the room, the profile is the only source of truth.
+  const profileLanguage = resolveReaderLanguage({ profile: dbUser?.language });
+
+  // Keep the room locked to the profile language. Re-running when the profile language
+  // changes also re-prepares the open room, so a member never keeps reading turns that
+  // were prepared for a language they no longer use. Nothing happens while no room is
+  // open, and a resync to the language already in use — or to a room with no finalized
+  // history — is skipped by the helpers above.
+  useEffect(() => {
+    const previous = readerLanguageRef.current;
+    /* eslint-disable react-hooks/set-state-in-effect -- profile-driven resync, not a render loop */
+    setReaderLanguage(profileLanguage);
+    /* eslint-enable react-hooks/set-state-in-effect */
+    readerLanguageRef.current = profileLanguage;
+    const id = groupIdRef.current;
+    if (!id) return;
+    // `turnsRef` may be one commit behind, which is all this gate needs: it only decides
+    // whether there is FINALIZED history to prepare (a live turn finalizes into the
+    // member's language on its own).
+    void prepareReaderHistory({
+      groupId: id,
+      language: profileLanguage,
+      previous,
+      turns: turnsRef.current,
+    });
+  }, [profileLanguage, prepareReaderHistory]);
 
   // Join requests are a SYSTEM-ADMIN view. Accepts an explicit group id so it can
   // run during `open` (before the selected-group state has settled).
@@ -108,6 +215,15 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
       setJoinRequests([]);
       const id = group._id;
       groupIdRef.current = id;
+      // The room reads in the member's saved profile language — the only language there
+      // is now. Record it for this group and abandon any in-flight preparation for the
+      // previously open one.
+      const initialLanguage = resolveReaderLanguage({ profile: dbUser?.language });
+      readerLanguageRef.current = initialLanguage;
+      languageRunRef.current += 1;
+      setReaderLanguage(initialLanguage);
+      setLanguageBusy(false);
+      setLanguageNotice("");
       // The DETAIL fetch is required to render the group; only its failure is a
       // hard error. Every optional sub-resource below is independent, so a single
       // forbidden subordinate request can NEVER blank the whole screen.
@@ -118,18 +234,37 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
         setError(err.message || "Could not open the group.");
         return;
       }
-      void refreshTurns(id).catch(() => {});
+      // Older turns may predate this member's language, and the room no longer offers a
+      // selector: prepare their missing translations automatically, ONCE the transcript
+      // has loaded — an empty/fresh room must not spend the strict `history` rate limit
+      // (5/min) on a request that cannot produce anything. `previous: ""` is required,
+      // because the reference above already holds the same language and the no-op guard
+      // would otherwise swallow this very first backfill. Non-fatal by design.
+      void refreshTurns(id)
+        .then((loaded) => {
+          // The member may have left or switched rooms while the transcript loaded.
+          if (groupIdRef.current !== id) return null;
+          return prepareReaderHistory({
+            groupId: id,
+            language: initialLanguage,
+            previous: "",
+            turns: loaded,
+          });
+        })
+        .catch(() => {});
       const canAccess = canOpenGroup({ membership: d?.group?.membership, isSystemAdmin: adminUser });
       if (canAccess) {
         socket?.emit("group:join", { groupId: id });
         if (adminUser) void reloadJoinRequests(id);
       }
     },
-    [refreshDetail, refreshTurns, socket, adminUser, reloadJoinRequests]
+    [refreshDetail, refreshTurns, socket, adminUser, reloadJoinRequests, dbUser?.language, prepareReaderHistory]
   );
 
   const close = useCallback(() => {
     if (groupIdRef.current) socket?.emit("group:leave", { groupId: groupIdRef.current });
+    // Forget the room: a later profile-language resync must NOT prepare a closed group.
+    groupIdRef.current = "";
     setSelected(null);
     setDetail(null);
     setTurns([]);
@@ -198,6 +333,13 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
   const transferFloor = (toUserId) => act((id) => apiFetch(`/groups/${id}/floor/transfer`, { method: "POST", body: JSON.stringify({ turnId: floor?.turnId, toUserId }) }));
   const removeMember = (userId) => act((id) => apiFetch(`/groups/${id}/members/${userId}`, { method: "DELETE" }));
   const assignAdmin = (userId, on) => act((id) => apiFetch(`/groups/${id}/admins`, { method: "POST", body: JSON.stringify({ userId, on }) }));
+
+  // Admin hand-queue overrides + the per-turn duration cap. Server-authorized
+  // (group admins and system admins); `act` refreshes the room detail afterwards so
+  // the queue, the cap and the countdown all reflect authoritative state.
+  const removeHand = (userId) => act((id) => apiFetch(`/groups/${id}/hands/${encodeURIComponent(String(userId))}`, { method: "DELETE" }));
+  const clearHands = () => act((id) => apiFetch(`/groups/${id}/hands/clear`, { method: "POST" }));
+  const setTurnLimit = (turnLimitMs) => act((id) => apiFetch(`/groups/${id}/turn-limit`, { method: "POST", body: JSON.stringify({ turnLimitMs }) }));
 
   const decideJoinRequest = useCallback(
     async (requestId, approve) => {
@@ -538,6 +680,9 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
     speakerStatus: effectiveSpeakerStatus,
     connectionStatus,
     recovered,
+    readerLanguage,
+    languageBusy,
+    languageNotice,
     voiceDiagnostics: voiceDiagnosticsSnapshot(),
     open,
     close,
@@ -551,6 +696,9 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
     transferFloor,
     removeMember,
     assignAdmin,
+    removeHand,
+    clearHands,
+    setTurnLimit,
     decideJoinRequest,
     createGroup,
     startSpeaking,

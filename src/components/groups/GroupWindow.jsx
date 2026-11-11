@@ -10,11 +10,14 @@ import {
   MoveRight,
   Settings,
   Square,
+  Timer,
   UserMinus,
   Users,
+  X,
 } from "lucide-react";
 import Drawer from "./Drawer";
 import { readerText } from "@/lib/client/groupReducer";
+import { TURN_LIMIT_CHOICES_MS, turnCountdown, turnLimitLabel } from "@/lib/client/groupTimer";
 import { connectionLabel } from "@/lib/client/realtimeSocket";
 
 const MemberAvatar = ({ name, photoURL, size = 24 }) => {
@@ -57,7 +60,9 @@ const GroupWindow = ({
   joinRequests,
   isAdmin,
   currentUserId,
-  currentLanguage,
+  readerLanguage = "",
+  languageBusy = false,
+  languageNotice = "",
   speakerStatus,
   speaking,
   busy,
@@ -74,6 +79,9 @@ const GroupWindow = ({
   onRemove,
   onAssignAdmin,
   onDecide,
+  onRemoveHand,
+  onClearHands,
+  onSetTurnLimit,
   isSystemAdmin,
   connectionStatus = "connected",
   recovered = 0,
@@ -86,14 +94,42 @@ const GroupWindow = ({
   const bottomRef = useRef(null);
 
   const group = detail?.group;
-  const members = detail?.members || [];
+  const members = useMemo(() => detail?.members || [], [detail]);
   const hands = useMemo(() => detail?.hands || [], [detail]);
-  const floor = detail?.floor || { state: "idle", speakerId: null, turnId: null };
+  const floor = useMemo(() => detail?.floor || { state: "idle", speakerId: null, turnId: null }, [detail]);
   const me = members.find((m) => m.userId === currentUserId);
   const myHand = hands.some((h) => h.userId === currentUserId);
   const speakerId = floor.speakerId;
   const speaker = members.find((m) => m.userId === speakerId);
   const orderedHands = useMemo(() => [...hands].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0)), [hands]);
+
+  // What THIS member reads the room in. Locked to the saved profile language by the
+  // hook — the room has no language selector — so the transcript simply renders in it.
+  // `|| "en"` only covers the first paint before the hook has a group open.
+  const readingLanguage = readerLanguage || "en";
+
+  // Live countdown for the per-turn duration cap. The server owns the absolute
+  // deadline; this timer only re-renders it. It runs ONLY while a recording turn
+  // has a deadline, so a room with the cap off never ticks.
+  const turnDeadline = floor?.turnDeadlineAt || null;
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!turnDeadline) return undefined;
+    /* eslint-disable react-hooks/set-state-in-effect -- resync when a new deadline appears, then tick */
+    setNowMs(Date.now());
+    /* eslint-enable react-hooks/set-state-in-effect */
+    const id = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [turnDeadline]);
+  const countdown = useMemo(() => turnCountdown({ floor, nowMs }), [floor, nowMs]);
+
+  // Values for the moderator's cap selector: the standard choices plus whatever a
+  // custom value is actually stored (so the select never misrepresents the server).
+  const storedLimit = Number(group?.turnLimitMs) || 0;
+  const limitChoices = useMemo(
+    () => (TURN_LIMIT_CHOICES_MS.includes(storedLimit) ? TURN_LIMIT_CHOICES_MS : [...TURN_LIMIT_CHOICES_MS, storedLimit].sort((a, b) => a - b)),
+    [storedLimit]
+  );
 
   // Auto-scroll ONLY near the bottom; otherwise surface a new-updates indicator.
   useEffect(() => {
@@ -148,9 +184,17 @@ const GroupWindow = ({
         <MemberAvatar name={group.name} photoURL={group.imageUrl} size={36} />
         <div className="min-w-0 flex-1">
           <h2 className="truncate text-sm font-bold text-slate-900">{group.name}</h2>
-          <p className="truncate text-[11px] text-slate-400">
-            {group.memberCount} member{group.memberCount === 1 ? "" : "s"}
-            {me ? ` • you are ${me.role === "groupAdmin" ? "an admin" : "a member"}` : isAdmin ? " • system admin" : ""}
+          <p className="flex items-center gap-1 text-[11px] text-slate-400">
+            <span className="truncate">
+              {group.memberCount} member{group.memberCount === 1 ? "" : "s"}
+              {me ? ` • you are ${me.role === "groupAdmin" ? "an admin" : "a member"}` : isAdmin ? " • system admin" : ""}
+            </span>
+            {languageBusy && (
+              <LoaderCircle
+                className="h-3 w-3 shrink-0 animate-spin text-amber-500"
+                aria-hidden="true"
+              />
+            )}
           </p>
         </div>
         <button
@@ -182,6 +226,16 @@ const GroupWindow = ({
         </button>
       </header>
 
+      {languageNotice && (
+        <p
+          role="status"
+          aria-live="polite"
+          className="border-b border-slate-200 bg-amber-50/70 px-3 py-1 text-center text-[11px] font-medium text-amber-700 sm:px-6"
+        >
+          {languageNotice}
+        </p>
+      )}
+
       {/* Compact current-speaker area */}
       <div className="border-b border-slate-200 bg-white px-3 py-2 sm:px-6">
         <div className="mx-auto flex max-w-3xl items-center gap-3">
@@ -206,6 +260,22 @@ const GroupWindow = ({
                   <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-rose-500" /> live
                 </span>
               )}
+              {countdown.active && (
+                <span
+                  role="timer"
+                  title="Time left for this turn"
+                  className={`flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold tabular-nums ${
+                    countdown.expired
+                      ? "bg-rose-100 text-rose-700"
+                      : countdown.warning
+                      ? "bg-amber-100 text-amber-700"
+                      : "bg-slate-100 text-slate-600"
+                  }`}
+                >
+                  <Timer className="h-3 w-3" aria-hidden="true" />
+                  {countdown.expired ? "Time's up" : countdown.label}
+                </span>
+              )}
             </>
           ) : (
             <p className="text-sm text-slate-500">No one is speaking.</p>
@@ -225,7 +295,7 @@ const GroupWindow = ({
         <div className="mx-auto flex max-w-3xl flex-col gap-3">
           {turns.length === 0 && <p className="py-10 text-center text-sm text-slate-400">No speaking turns yet.</p>}
           {turns.map((turn) => {
-            const view = readerText(turn, currentLanguage);
+            const view = readerText(turn, readingLanguage);
             const who = members.find((m) => m.userId === turn.speakerId);
             const mine = turn.speakerId === currentUserId;
             return (
@@ -399,7 +469,19 @@ const GroupWindow = ({
         ) : (
           <div className="space-y-5">
             <div>
-              <p className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-slate-400">Hand queue</p>
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Hand queue</p>
+                {orderedHands.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={onClearHands}
+                    className="rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 disabled:opacity-40"
+                  >
+                    Clear queue
+                  </button>
+                )}
+              </div>
               {orderedHands.length === 0 && <p className="text-xs text-slate-400">No raised hands.</p>}
               <ul className="space-y-1">
                 {orderedHands.map((h, index) => (
@@ -414,6 +496,16 @@ const GroupWindow = ({
                       className="rounded-lg bg-amber-500 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-amber-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 disabled:opacity-40"
                     >
                       Give floor
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => onRemoveHand(h.userId)}
+                      aria-label={`Remove ${h.displayName} from the speaker queue`}
+                      title="Remove from queue"
+                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-500 hover:bg-rose-50 hover:text-rose-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-300 disabled:opacity-40"
+                    >
+                      <X className="h-4 w-4" />
                     </button>
                   </li>
                 ))}
@@ -430,6 +522,33 @@ const GroupWindow = ({
                   </button>
                 </div>
               )}
+            </div>
+
+            <div>
+              <p className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                Turn time limit
+              </p>
+              <div className="flex items-center gap-2">
+                <Timer className="h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
+                <select
+                  value={storedLimit}
+                  onChange={(event) => onSetTurnLimit(Number(event.target.value))}
+                  disabled={busy}
+                  aria-label="Maximum duration of a speaking turn"
+                  className="min-h-11 flex-1 rounded-xl border border-slate-200 bg-white px-2 text-sm text-slate-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 disabled:opacity-50"
+                >
+                  {limitChoices.map((ms) => (
+                    <option key={ms} value={ms}>
+                      {turnLimitLabel(ms)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <p className="mt-1 text-[11px] text-slate-400">
+                {storedLimit > 0
+                  ? "An over-time turn is finalized automatically and the floor is released. A new limit applies from the next turn."
+                  : "No limit: a speaker keeps the floor until they stop or a moderator ends the turn."}
+              </p>
             </div>
 
             <div>
