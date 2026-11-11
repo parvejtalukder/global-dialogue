@@ -24,3 +24,13 @@ export const applyJoinRequested = (groups, id) =>
   groups.map((g) =>
     String(g._id) === String(id) ? { ...g, joinRequestStatus: "pending" } : g
   );
+
+// Human-readable cooldown for a rate-limited action. The server reports the remaining
+// window in ms; it is rounded UP so the user is never told "0s". Returns "" when the
+// answer carries no timing (the caller then falls back to the server's own message), so
+// a plain 429 never produces a made-up countdown.
+export const rateLimitNotice = ({ retryAfterMs, action = "requests" } = {}) => {
+  const ms = Number(retryAfterMs);
+  if (!Number.isFinite(ms) || ms <= 0) return "";
+  return `Too many ${action}. Try again in ${Math.ceil(ms / 1000)}s.`;
+};

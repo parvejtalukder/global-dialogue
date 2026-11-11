@@ -148,9 +148,9 @@ test("G-RL4: a CLOSED room is never prepared, and reopening prepares the current
   assert.deepEqual(hist[1].body, { language: "ta", limit: 20 });
 });
 
-test("G-RL5: a fresh / not-yet-finalized room spends NO history request (429 guard)", async () => {
-  // An empty room: there is nothing to backfill, so the strict `history` rate limit
-  // (5/min) must not be touched just by opening it.
+test("G-RL5: a fresh / not-yet-finalized room spends NO history request", async () => {
+  // An empty room: there is nothing to backfill, so opening it must not spend a request
+  // (or provider cost) that cannot produce anything.
   const empty = await mountRoom({ language: "bn", serverTurns: [] });
   await empty.api().open(ROOM);
   await settle();

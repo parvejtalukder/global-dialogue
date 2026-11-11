@@ -34,6 +34,9 @@ export default async function apiFetch(path, options = {}) {
         : `Request failed (${response.status})`);
     const error = new Error(message);
     error.status = response.status;
+    // Rate limits report how long to wait, so the UI can say so instead of inviting a
+    // retry that is guaranteed to fail.
+    if (Number.isFinite(data.retryAfterMs)) error.retryAfterMs = Number(data.retryAfterMs);
     throw error;
   }
 

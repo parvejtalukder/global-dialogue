@@ -6,6 +6,7 @@ import {
   beginRequest,
   endRequest,
   applyJoinRequested,
+  rateLimitNotice,
 } from "../../src/lib/client/groupActions.js";
 
 let pass = 0;
@@ -53,6 +54,19 @@ ok("endRequest removes only the finished group", JSON.stringify(endRequest(["B",
   ok("optimistic update is idempotent", again.find((g) => g._id === "B").joinRequestStatus === "pending");
   ok("optimistic update does not mutate the input", before.find((g) => g._id === "B").joinRequestStatus === null);
 }
+
+// rateLimitNotice: a 429 must tell the user HOW LONG to wait; without timing info the
+// caller falls back to the server's own wording instead of inventing a countdown.
+ok(
+  "a cooldown is stated in whole seconds, rounded up",
+  rateLimitNotice({ retryAfterMs: 41500, action: "join attempts" }) === "Too many join attempts. Try again in 42s."
+);
+ok("a sub-second cooldown never says 0s", rateLimitNotice({ retryAfterMs: 120, action: "join attempts" }).endsWith("in 1s."));
+ok(
+  "no timing -> no invented countdown (server message wins)",
+  rateLimitNotice({}) === "" && rateLimitNotice({ retryAfterMs: 0 }) === "" && rateLimitNotice({ retryAfterMs: null }) === ""
+);
+ok("the default wording stays generic for other actions", rateLimitNotice({ retryAfterMs: 5000 }) === "Too many requests. Try again in 5s.");
 
 console.log(out.join("\n"));
 console.log(`SUMMARY groups.actions: N=${pass + fail} pass=${pass} fail=${fail}`);

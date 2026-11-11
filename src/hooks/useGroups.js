@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import apiFetch from "@/utils/apiFetch";
 import { mergeTurns } from "@/lib/client/groupReducer";
-import { applyJoinRequested, beginRequest, canOpenGroup, endRequest, resolveGroupId } from "@/lib/client/groupActions";
+import { applyJoinRequested, beginRequest, canOpenGroup, endRequest, rateLimitNotice, resolveGroupId } from "@/lib/client/groupActions";
 import {
   READER_HISTORY_LIMIT,
   READER_HISTORY_MAX_PAGES,
@@ -279,7 +279,13 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
         await fn(gid);
         if (reload) await refreshDetail(gid);
       } catch (err) {
-        setError(err.message || "Action failed.");
+        // A rate-limited action must say HOW LONG to wait: a bare "slow down" leaves the
+        // user clicking a control whose only possible answer is another 429.
+        setError(
+          rateLimitNotice({ retryAfterMs: err?.retryAfterMs, action: "group actions" })
+          || err?.message
+          || "Action failed."
+        );
       } finally {
         setBusy(false);
       }
@@ -310,7 +316,13 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
         await loadGroups();
         return { ok: true };
       } catch (err) {
-        setRequestError(err?.message || "Could not send the join request.");
+        // A rate-limited click is not a mystery failure: say how long to wait instead of
+        // leaving the user re-clicking a button whose only possible answer is another 429.
+        setRequestError(
+          rateLimitNotice({ retryAfterMs: err?.retryAfterMs, action: "join attempts" })
+          || err?.message
+          || "Could not send the join request."
+        );
         return { ok: false, error: err };
       } finally {
         requestingRef.current = endRequest(requestingRef.current, id);
@@ -326,7 +338,14 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
       await loadGroups();
     });
 
-  const raiseHand = () => act((id) => apiFetch(`/groups/${id}/hands`, { method: "POST" }));
+  const raiseHand = () =>
+    act(async (id) => {
+      const res = await apiFetch(`/groups/${id}/hands`, { method: "POST" });
+      // The server declines while this member still holds the floor. Without this the click
+      // would look like it did nothing at all (no error, no hand, no queue position).
+      if (res?.data?.raised === false) setError("End your turn before joining the queue again.");
+      return res;
+    });
   const lowerHand = () => act((id) => apiFetch(`/groups/${id}/hands`, { method: "DELETE" }));
   const grantFloor = (userId) => act((id) => apiFetch(`/groups/${id}/floor`, { method: "POST", body: JSON.stringify({ userId }) }));
   const endTurn = () => act((id) => apiFetch(`/groups/${id}/floor/end`, { method: "POST", body: JSON.stringify({ turnId: floor?.turnId }) }));
@@ -517,6 +536,17 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
       setSpeaking(false);
       setSpeakerStatus("idle");
       recordVoiceEvent("group_start_failed", "start_failed", { active: false });
+      // The guard at the top of this callback returns SILENTLY for any truthy
+      // `recRef.current`, so a failed start must release the recognizer here — otherwise
+      // the control stays dead for the rest of the session with no way back.
+      recRef.current = null;
+      // The server turn was already created: release it too, or the room keeps a speaker
+      // who never recorded and the floor is held until the lease/cap expires.
+      const createdTurnId = activeTurnRef.current;
+      activeTurnRef.current = null;
+      if (createdTurnId != null) {
+        void apiFetch(`/groups/${id}/turns/${createdTurnId}/interrupt`, { method: "POST" }).catch(() => {});
+      }
     } finally {
       startingRef.current = false;
     }
@@ -539,7 +569,8 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
       if (payload.floor?.speakerId !== currentUserId && recRef.current) void stopSpeaking();
     };
     const onHands = (payload) => {
-      if (sameGroup(payload)) void refreshDetail(payload.groupId);
+      // Best-effort resync: a transient failure must never become an unhandled rejection.
+      if (sameGroup(payload)) void refreshDetail(payload.groupId).catch(() => {});
     };
     const onTurn = (turn) => {
       if (String(turn?.groupId) === groupIdRef.current) {
@@ -548,12 +579,21 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
     };
     const onMembership = (payload) => {
       if (!sameGroup(payload)) return;
-      // Removed from the group: stop the mic IMMEDIATELY (the server also rejects
-      // any later content); never restart it.
-      if (payload.membership === null && String(payload.userId) === currentUserId && recRef.current) {
-        void stopSpeaking();
+      const selfRemoved = payload.membership === null && String(payload.userId) === currentUserId;
+      if (selfRemoved) {
+        // Removed from the group: stop the mic IMMEDIATELY (the server also rejects any
+        // later content); never restart it.
+        if (recRef.current) void stopSpeaking();
+        // …and do NOT keep a stale room open: every resync from here on is a 403 for a
+        // member who is gone (a system admin may still observe the group, so they stay).
+        if (!adminUser) {
+          close();
+          void loadGroups();
+          return;
+        }
       }
-      void refreshDetail(payload.groupId);
+      // Best-effort resync: a transient failure must never become an unhandled rejection.
+      void refreshDetail(payload.groupId).catch(() => {});
       void loadGroups();
     };
     const onJoinRequest = () => {
@@ -569,15 +609,22 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
       socket.emit("group:join", { groupId: id });
       try {
         await refreshDetail(id);
-        await refreshTurns(id);
-        await reloadJoinRequests();
-      } catch {
-        setConnectionStatus("offline");
-        setError("You are no longer a member of this group.");
-        close();
-        await loadGroups();
+      } catch (err) {
+        // ONLY an authorization/membership failure means the member is gone. Closing the
+        // room for a transient network/db error would destroy their view for no reason.
+        if (err?.status === 403 || err?.status === 404) {
+          setConnectionStatus("offline");
+          setError("You are no longer a member of this group.");
+          close();
+          await loadGroups();
+        } else {
+          setConnectionStatus("reconnecting");
+        }
         return;
       }
+      // A transcript hiccup must not be mistaken for a membership failure.
+      void refreshTurns(id).catch(() => {});
+      await reloadJoinRequests();
       // BOUNDED missed-update recovery: cursor = (updatedAt, id) of the newest turn
       // we know, so UPDATES to existing turns are recovered too (a turn can gain a
       // translation without its turnId changing). Paginated, hard-capped.
@@ -631,7 +678,7 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
       socket.off("groupMembership", onMembership);
       socket.off("groupJoinRequest", onJoinRequest);
     };
-  }, [socket, currentUserId, stopSpeaking, refreshDetail, refreshTurns, close, loadGroups, reloadJoinRequests]);
+  }, [socket, currentUserId, adminUser, stopSpeaking, refreshDetail, refreshTurns, close, loadGroups, reloadJoinRequests]);
 
   // Explicit recording heartbeat — independent of transcript changes, so brief
   // silence is never treated as a disconnect. 7s < the server's 15s lease.

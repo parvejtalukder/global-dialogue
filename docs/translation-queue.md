@@ -27,6 +27,24 @@ Key modules (`src/lib/queue/`):
 - `executor.js` – app boundary: queue ON ⇒ persist intent (+ close the message
   marker); queue OFF ⇒ caller's `direct` path (unchanged behavior). **No silent
   fallback to direct provider calls when the queue is enabled.**
+
+## Free fallback provider (background jobs included)
+
+`translateText` (`src/lib/server/translate.js`) wraps the OpenRouter call with a
+**key-less fallback** (`@vitalets/google-translate-api`, `src/lib/server/freeTranslate.js`).
+Every background path that already calls `translateText` inherits it unchanged:
+`worker-core.js:117` (direct messages) and `worker-core.js:206` (group turns), plus the
+app routes (`/api/translate/get`, `/api/messages/send/[id]`, live session routes).
+
+- It triggers on a missing key, HTTP/transport errors, rate limits, timeouts, malformed
+  responses, and rejected/empty/truncated output.
+- If the fallback also fails, the ORIGINAL error is rethrown, so `provider_rate_limit`
+  pause-recording (`worker.js:72`), queue retries and per-language failure handling are
+  untouched.
+- ONE boundary is deliberate: when the shared provider gate pauses OpenRouter or the local
+  provider slot is exhausted, `worker.js` throws a DEFERRAL before `translateText` runs, so
+  no free call is made — the job is simply retried. Disable the fallback entirely with
+  `TRANSLATE_FREE_FALLBACK=0` (`audit/voice/free.fallback.test.mjs` covers the contract).
 - `reconcile.js` – closes the message-save → intent-create gap by scanning the
   message-embedded `translationQueue` marker.
 - `worker-core.js` – pure per-intent logic (idempotent, DI, deferral-aware).

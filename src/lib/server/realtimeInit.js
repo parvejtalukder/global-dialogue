@@ -85,6 +85,3 @@ export const realtimeStatus = () => {
   };
 };
 
-// Raw Redis client for the SHARED group limiter (null when not configured).
-export const getSharedRedisClient = () => getRealtimeBus()?.getRedisClient?.() ?? null;
-

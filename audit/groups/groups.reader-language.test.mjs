@@ -124,8 +124,8 @@ const main = async () => {
     shouldRequestHistory({ groupId: "", language: "ta", previous: "bn" }) === false &&
       shouldRequestHistory({ groupId: "g1", language: "", previous: "bn" }) === false
   );
-  // A room with nothing FINALIZED has nothing to backfill, so asking would only spend the
-  // strict `history` rate limit (5/min) — which is what produced 429s on new rooms.
+  // A room with nothing FINALIZED has nothing to backfill, so asking would only spend a
+  // pointless request (and provider cost) on a new room.
   ok("a fresh/empty room has no history to prepare", hasHistoryToPrepare({ turns: [] }) === false);
   ok(
     "...nor does a missing or non-array transcript",

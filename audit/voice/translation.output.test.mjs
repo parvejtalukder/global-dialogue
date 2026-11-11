@@ -2,8 +2,13 @@
 //
 // Run: node --test audit/voice/translation.output.test.mjs
 // (These server modules use relative imports only, so no alias loader is needed.)
+//
+// The FREE fallback (Google) is disabled ON PURPOSE: this suite asserts the provider's OWN
+// rejection of unusable output, which is only observable when nothing else may run instead.
 import test from "node:test";
 import assert from "node:assert/strict";
+
+process.env.TRANSLATE_FREE_FALLBACK = "0";
 
 import {
   extractMessageContent,

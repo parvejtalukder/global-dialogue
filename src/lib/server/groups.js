@@ -93,7 +93,6 @@ export const createGroupService = ({
   translateText,
   getIO,
   runTranslation,
-  rateLimit,
   now = () => new Date(),
 }) => {
   const col = async (name) => (await getDB()).collection(name);
@@ -101,19 +100,6 @@ export const createGroupService = ({
   // Translation ALWAYS goes through the shared execution path (never a bare
   // translateText when a shared path is configured).
   const translate = runTranslation || translateText;
-  const limit = rateLimit || (() => ({ allowed: true, retryAfterMs: 0 }));
-  const enforceLimit = (action, actor, groupId) => {
-    const check = limit({
-      action,
-      userId: String(actor._id),
-      groupId: String(groupId),
-      now: now().getTime(),
-    });
-    if (!check.allowed) {
-      throw new ApiError(429, "Too many requests. Please slow down and try again.");
-    }
-    return check;
-  };
 
   const loadActor = async (firebaseUid) => {
     const users = await col("users");
@@ -371,7 +357,6 @@ export const createGroupService = ({
     const groups = await col("groups");
     const group = await groups.findOne({ _id: oid(groupId) });
     if (!group) throw new ApiError(404, "Group not found.");
-    enforceLimit("join", actor, groupId);
     const existingMembership = await getMembership(group._id, actor._id);
     if (existingMembership) return { state: "member" };
 
@@ -515,7 +500,6 @@ export const createGroupService = ({
   async function raiseHand({ actor, groupId }) {
     const gid = oid(groupId);
     await requireParticipation(groupId, actor);
-    enforceLimit("hand", actor, groupId);
     // Heal the room on any activity: an over-time speaker is released before the
     // queue is read, so a member is never queued behind a stalled turn.
     await enforceTurnDeadline(groupId);
@@ -544,7 +528,6 @@ export const createGroupService = ({
   async function lowerHand({ actor, groupId }) {
     const gid = oid(groupId);
     await requireParticipation(groupId, actor);
-    enforceLimit("hand", actor, groupId);
     await (await col("group_hands")).deleteOne({ groupId: gid, userId: actor._id });
     emit(`group:${groupId}`, "groupHands", { groupId: String(groupId) });
     return { lowered: true };
@@ -563,7 +546,6 @@ export const createGroupService = ({
   async function lowerHandOf({ actor, groupId, userId }) {
     await requireGroupAdmin(groupId, actor);
     if (!ObjectId.isValid(String(userId))) throw new ApiError(400, "Invalid member id.");
-    enforceLimit("floor", actor, groupId);
     const gid = oid(groupId);
     const targetId = oid(userId);
     const floor = (await (await col("groups")).findOne({ _id: gid }))?.floor;
@@ -579,7 +561,6 @@ export const createGroupService = ({
   // Clear the whole speaker queue (never the floor itself).
   async function clearHands({ actor, groupId }) {
     await requireGroupAdmin(groupId, actor);
-    enforceLimit("floor", actor, groupId);
     const gid = oid(groupId);
     const res = await (await col("group_hands")).deleteMany({ groupId: gid });
     const removed = Number(res?.deletedCount) || 0;
@@ -667,7 +648,6 @@ export const createGroupService = ({
 
   async function grantFloor({ actor, groupId, userId }) {
     await requireGroupAdmin(groupId, actor);
-    enforceLimit("floor", actor, groupId);
     // An over-time speaker is released FIRST, otherwise "someone already has the
     // floor" would block the moderator from seating the next speaker.
     await enforceTurnDeadline(groupId);
@@ -734,7 +714,6 @@ export const createGroupService = ({
 
   async function transferFloor({ actor, groupId, turnId, toUserId }) {
     await requireGroupAdmin(groupId, actor);
-    enforceLimit("floor", actor, groupId);
     const gid = oid(groupId);
     const targetId = oid(toUserId);
     if (!(await isParticipant(gid, targetId))) throw new ApiError(404, "Participant not found.");
@@ -1024,7 +1003,6 @@ export const createGroupService = ({
 
   async function snapshot({ actor, groupId, turnId, sessionId, revision, originalText }) {
     await requireParticipation(groupId, actor);
-    enforceLimit("update", actor, groupId);
     // Time-limit guard: an over-time turn is released BEFORE any content is written.
     if (await enforceTurnDeadline(groupId)) {
       throw new ApiError(409, "The time limit for this turn has been reached.");
@@ -1080,7 +1058,6 @@ export const createGroupService = ({
 
   async function finalizeTurn({ actor, groupId, turnId, sessionId, revision, originalText }) {
     await requireParticipation(groupId, actor);
-    enforceLimit("update", actor, groupId);
     // The cap wins over a late finalize: the turn was already finalized as over-time.
     if (await enforceTurnDeadline(groupId)) {
       throw new ApiError(409, "The time limit for this turn has been reached.");
@@ -1211,7 +1188,6 @@ export const createGroupService = ({
   // translates unbounded history automatically.
   async function generateHistoryLanguage({ actor, groupId, language, limit = 20 }) {
     await requireGroupAccess(groupId, actor);
-    enforceLimit("history", actor, groupId);
     const gid = oid(groupId);
     const lang = String(language || "").trim().toLowerCase();
     if (!lang) throw new ApiError(400, "A target language is required.");

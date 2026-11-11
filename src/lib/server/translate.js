@@ -5,6 +5,7 @@ import {
   TRANSLATION_OUTPUT_CONTRACT,
   validateTranslationOutput,
 } from "./translationOutput.js";
+import { freeTranslate, isFreeFallbackEnabled, shouldUseFreeFallback } from "./freeTranslate.js";
 
 const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
 
@@ -37,7 +38,10 @@ const buildSystemPrompt = (mode, { segment = false } = {}) =>
     TRANSLATION_OUTPUT_CONTRACT,
   ].join(" ");
 
-export const translateText = async (
+// The PRIMARY provider (OpenRouter). Kept byte-for-byte in charge of its own error
+// classification: every failure below is exactly what callers saw before the free fallback
+// existed, and `translateText` rethrows it whenever the fallback cannot help.
+const translateWithProvider = async (
   text,
   sourceLanguage,
   targetLanguage,
@@ -186,5 +190,45 @@ export const translateText = async (
     throw error;
   } finally {
     clearTimeout(timeout);
+  }
+};
+
+// PUBLIC translation entry point: the primary provider plus the FREE (key-less) Google
+// fallback for provider outages.
+//
+// Fallback triggers: a missing API key, HTTP/transport errors, rate limits, timeouts,
+// malformed responses, and rejected/empty/truncated output (`provider_empty`,
+// `provider_truncated`, `provider_reasoning_leak`, `provider_invalid_output`).
+// Caller-contract errors (`translate_empty_input`, `translate_missing_target`) are NEVER
+// delegated to another provider.
+//
+// If the fallback also fails, the ORIGINAL provider error is rethrown unchanged, so queue
+// retries, `provider_rate_limit` diagnostics, per-language failure handling and the
+// existing error contract all keep working. Only error CODES are logged, never content.
+export const translateText = async (text, sourceLanguage, targetLanguage, options = {}) => {
+  try {
+    return await translateWithProvider(text, sourceLanguage, targetLanguage, options);
+  } catch (error) {
+    if (!isFreeFallbackEnabled() || !shouldUseFreeFallback({ error, text })) {
+      throw error;
+    }
+    try {
+      const translated = await freeTranslate({
+        text,
+        source: sourceLanguage,
+        target: targetLanguage,
+      });
+      console.warn("Translation used the free fallback provider:", {
+        reason: error.code || "provider_error",
+        mode: options.mode || "final",
+      });
+      return translated;
+    } catch (fallbackError) {
+      console.error("Free translation fallback failed:", {
+        reason: fallbackError?.code || "unknown",
+      });
+      // The primary failure is the authoritative one.
+      throw error;
+    }
   }
 };

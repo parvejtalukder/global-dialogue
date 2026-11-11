@@ -55,8 +55,6 @@ and a Socket.IO client cannot talk to a raw `upgradeWebSocket()` endpoint. So:
   `(updatedAt,_id)` cursor + tie-breaker + pagination.
 - **Member removal across instances** — `revokeSocketAccess` publishes a revoke so
   every instance drops the user from `group:<id>`.
-- **Shared group limits** — `groupsFactory` now uses the Redis-backed
-  `makeSharedGroupLimiter` (falling back to process-local when Redis is absent).
 
 
 ## Required Vercel configuration

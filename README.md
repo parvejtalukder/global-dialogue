@@ -78,7 +78,12 @@ Configuration lives in `.env` (see the file for the full list). Notable keys:
 - `MONGODB_URI`, `DB_NAME` — MongoDB
 - `GOOGLE_APPLICATION_CREDENTIALS=./serviceAccountKey.json` — Firebase Admin
 - `CLOUDINARY_*` — image uploads
-- `OPENROUTER_API_KEY` — translation
+- `OPENROUTER_API_KEY` — translation (primary provider)
+- `TRANSLATE_FREE_FALLBACK` — **free, key-less translation fallback** (default on):
+  when OpenRouter fails with no key / HTTP error / rate limit / timeout / empty or
+  truncated output, `translateText` retries through `@vitalets/google-translate-api` and
+  returns its text. If that also fails, the ORIGINAL provider error is rethrown, so queue
+  retries and `provider_*` diagnostics are unchanged. Set `0` to disable.
 - `NEXT_PUBLIC_FB_*` — Firebase client config
 - `NEXT_PUBLIC_SERVER_URL=/api` (same-origin API), `NEXT_PUBLIC_SOCKET_URL=` (same-origin socket)
 

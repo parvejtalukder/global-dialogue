@@ -39,7 +39,6 @@ export const mk = (options = {}) => {
     getIO: () => io,
     now: options.now || (() => new Date()),
     runTranslation: options.runTranslation,
-    rateLimit: options.rateLimit,
   });
   const usersCol = () => db.collection("users");
   const mkUser = async ({

@@ -1,5 +1,12 @@
 // Translation-service error classification (MOCKED fetch; no real provider).
+//
+// The FREE fallback (Google) is disabled here ON PURPOSE: this suite asserts that a
+// provider failure is classified and SURFACED, which is only observable when no second
+// provider is allowed to rescue the call. The fallback itself is covered by
+// audit/voice/free.fallback.test.mjs.
 import { translateText } from "../../src/lib/server/translate.js";
+
+process.env.TRANSLATE_FREE_FALLBACK = "0";
 
 let pass = 0;
 let fail = 0;

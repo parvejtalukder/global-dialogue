@@ -82,14 +82,28 @@ deduped per `(language, revision, mode)` and history generation is bounded
   created.
 - No new provider/storage dependency was added.
 
-## Request limits (server-enforced)
+## Request limits: NONE for group actions (deliberate)
 
-`groupLimits.js` applies a per `(action, group, user)` sliding window in the
-service: `join` 5/min, `hand` 20/min, `floor` 30/min, `update` (snapshots +
-finalize) 120/min, `history` 5/min. Exceeding a limit returns HTTP 429.
-**Stop/revoke (`endTurn`, `interruptTurn`) and the recording heartbeat are
-deliberately NOT limited**, so an administrator can always stop a runaway turn
-and a legitimate speaker can always renew its lease under load.
+Group actions are **not rate limited**. The per-`(action, group, user)` sliding windows
+(`join`/`hand`/`floor`/`update`/`history`) and their Redis-backed shared variant were
+**removed**, so no group route can answer **429** and no room action waits on a request
+count: joining, hand raising, floor changes, transcript updates and history backfills all
+execute immediately on the click.
+
+- Removed: `src/lib/server/groupLimits.js`, the `rateLimit`/`enforceLimit` seam in
+  `src/lib/server/groups.js`, the `makeSharedGroupLimiter` wiring in `groupsFactory.js`,
+  and the `getSharedRedisClient` accessor it used.
+- Contract test: `audit/groups/groups.unrestricted.test.mjs` fires bursts LARGER than
+  every budget that used to exist (30 joins, 50 hand raises, 200 snapshots, 20 history
+  backfills, 40 moderation calls, 35 floor grants) and asserts **zero** 429s while the
+  real work still happens on each call.
+- Domain refusals are unchanged and are **not** throttling: a turn held by someone else
+  (409), a revoked/expired speaking turn (403), an out-of-order revision, or an expired
+  grant still answer as before.
+- Abuse protection for these endpoints, if it is ever needed, belongs at the platform
+  edge (reverse proxy / WAF) rather than inside the room workflow. Note that the
+  *message/voice* endpoints still use `src/lib/server/request-limit.js` — that limiter is
+  unrelated to groups and was left untouched.
 
 ## Speaking lease / heartbeat
 
@@ -216,19 +230,16 @@ side cannot disagree.
   admin may moderate the floor (grant/end/transfer) but CANNOT approve joins or
   assign group-admins (server returns 403).
 
-## Group request limits (shared vs process-local)
+## Group request limits: removed
 
-- `src/lib/server/groupLimits.js#makeGroupLimiter` is PROCESS-LOCAL: it is NOT
-  deployment-wide (each app instance keeps its own buckets). This is what the
-  running app uses today.
-- `makeSharedGroupLimiter(getRedis)` performs atomic `INCR`+`PEXPIRE` on the
-  queue Redis so independent instances enforce ONE combined budget. It is used
-  when a Redis client is injected; without one it falls back to the process-local
-  limiter above. Because the Next.js app deliberately does not bundle the
-  queue/redis module, the app stays process-local until the Redis-based limiter is
-  wired in a deployment that also validates it.
-- Stop/revoke (End turn) and the recording heartbeat remain available even when a
-  limit is exhausted, so moderation is never blocked.
+- There are **no per-action group budgets** any more: `src/lib/server/groupLimits.js`
+  (process-local sliding windows AND the Redis-backed `makeSharedGroupLimiter`) was
+  deleted, so the group service has no limiter seam at all and cannot return 429. See
+  "Request limits: NONE for group actions" above for the contract test.
+- The /api groups path therefore also no longer touches Redis for limiting; the remaining
+  Redis use is realtime fan-out (`vercel-realtime.md`) and the translation queue.
+- Stop/revoke (End turn, interrupt) and the recording heartbeat behave as before — they
+  were never limited.
 
 
 ## Vercel deployment — SEPARATE from local completeness
