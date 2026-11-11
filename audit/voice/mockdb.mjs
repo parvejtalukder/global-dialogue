@@ -23,6 +23,11 @@ const eq = (a, b) => {
   return a === b;
 };
 const cmp = (a, b) => {
+  // MongoDB BSON ordering: a MISSING field is null, and null sorts BEFORE numbers/dates.
+  // The mock must agree, otherwise a guard like `{ "translation.attempt": { $lt: 5 } }` would
+  // wrongly reject a legacy document that has no such field.
+  if (a === undefined || a === null) return -1;
+  if (b === undefined || b === null) return 1;
   if (a instanceof Date || b instanceof Date) return new Date(a).getTime() - new Date(b).getTime();
   return a - b;
 };

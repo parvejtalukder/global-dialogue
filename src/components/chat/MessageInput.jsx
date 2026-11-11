@@ -25,7 +25,9 @@ const newClientId = () =>
 
 const statusText = (state, active) =>
   active
-    ? "Listening — sharing live"
+    ? "Listening — sharing live · Send finishes this message"
+    : state === "starting"
+    ? "Starting…"
     : state === "finalizing"
     ? "Finalizing…"
     : state === "unconfirmed"
@@ -117,16 +119,36 @@ const MessageInput = ({
 
   const voiceActive = voice.state === "listening";
   const voiceBusy = voice.state === "finalizing";
+  // A recording that has not finished yet (starting | listening). While it exists, Send is
+  // the VOICE send: capture stops, pending speech is drained, the source transcript is locked
+  // and handed to the translation/submission API (see useLiveVoice.send()).
+  const voiceSending = voiceActive || voice.state === "starting";
   const micDisabled =
     !voice.supported || !voice.localeReady || !receiverId || voiceBusy || sending;
 
   const handleMic = () => {
     if (voiceActive) {
-      voice.stop();
+      voice.stop(); // Stop IS Send: same stop -> drain -> lock -> handoff path
     } else if (!micDisabled) {
       setUsedVoice(true);
-      voice.start();
+      // Startup is async (session creation): contain any failure here instead of letting it
+      // become an unhandled promise rejection.
+      Promise.resolve(voice.start()).catch(() => {});
     }
+  };
+
+  // SEND & FINALIZATION TRIGGER. While a recording is in progress, pressing Send finishes the
+  // VOICE message (stop capture immediately, flush the pending speech, lock the complete
+  // source transcript, hand it off for translation). Any typed draft is PRESERVED — it is
+  // never discarded — and can be sent with the next Send once the voice message has been
+  // handed off.
+  const handleComposerSubmit = (event) => {
+    if (voiceSending) {
+      event.preventDefault();
+      voice.send();
+      return;
+    }
+    onSend(event);
   };
 
   const micLabel = voiceBusy
@@ -202,7 +224,7 @@ const MessageInput = ({
       )}
 
       <form
-        onSubmit={onSend}
+        onSubmit={handleComposerSubmit}
         className="mx-auto flex max-w-3xl items-end gap-2 rounded-2xl border border-slate-200 bg-slate-50 p-2 focus-within:border-amber-300 focus-within:ring-4 focus-within:ring-blue-50"
       >
         <button
@@ -275,8 +297,17 @@ const MessageInput = ({
 
         <button
           type="submit"
-          disabled={!draft.trim() || sending || loadingMessages}
-          aria-label="Send message"
+          disabled={
+            voiceSending
+              ? !receiverId || sending || loadingMessages
+              : !draft.trim() || sending || loadingMessages
+          }
+          aria-label={voiceSending ? "Send voice message" : "Send message"}
+          title={
+            voiceSending
+              ? "Send voice message — stops recording and hands off the complete transcript"
+              : "Send message"
+          }
           className="mb-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-500 text-white transition hover:bg-amber-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 disabled:cursor-not-allowed disabled:bg-slate-300"
         >
           {sending ? (
@@ -300,7 +331,7 @@ const MessageInput = ({
         ) : showGuidance ? (
           <p className="text-center text-[10px] text-slate-400">
             Voice shares your speech and its translation live, then sends one
-            message.
+            message — press Send to finish early.
           </p>
         ) : voice.supported && !voice.localeReady ? (
           <p className="text-center text-[10px] text-amber-700">

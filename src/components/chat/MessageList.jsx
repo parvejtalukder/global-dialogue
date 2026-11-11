@@ -1,6 +1,7 @@
 "use client";
 
 import MessageBubble from "@/components/chat/MessageBubble";
+import MessageBoundary from "@/components/chat/MessageBoundary";
 import { LoaderCircle, MessageCircle } from "lucide-react";
 
 const MessageList = ({
@@ -30,11 +31,13 @@ const MessageList = ({
           </div>
         ) : (
           messages.map((message, index) => (
-            <MessageBubble
-              key={message._id || `${message.createdAt}-${index}`}
-              message={message}
-              currentUserId={currentUserId}
-            />
+            // One bad record can only cost its OWN bubble (see MessageBoundary).
+            <MessageBoundary key={message._id || `${message.createdAt}-${index}`}>
+              <MessageBubble
+                message={message}
+                currentUserId={currentUserId}
+              />
+            </MessageBoundary>
           ))
         )}
         <div ref={bottomRef} />

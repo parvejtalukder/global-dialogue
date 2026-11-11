@@ -1,0 +1,165 @@
+"use client";
+
+import { useEffect } from "react";
+import ChatSidebar from "@/components/chat/ChatSidebar";
+import ChatWindow from "@/components/chat/ChatWindow";
+import GroupWindow from "@/components/groups/GroupWindow";
+import Loader from "@/components/Loader";
+import SelectLanguage from "@/components/popups/SelectLanguage";
+import useChat from "@/hooks/useChat";
+import useGroups from "@/hooks/useGroups";
+import { isSystemAdminUser } from "@/lib/client/roles";
+import { isListHidden } from "@/lib/client/groupNav";
+
+const Chat = () => {
+  const {
+    loading,
+    dbUser,
+    user,
+    socket,
+
+    showLanguagePopup,
+    setShowLanguagePopup,
+    handleLanguageSelect,
+
+    activeTab,
+    handleTabChange,
+    handleFindPeople,
+
+    conversations,
+    visiblePeople,
+
+    search,
+    setSearch,
+
+    selectedUser,
+    openChat,
+    closeMobileChat,
+    mobileChatOpen,
+
+    messages,
+    loadingMessages,
+    currentUserId,
+    sending,
+    draft,
+    setDraft,
+    handleSend,
+    handleSendImage,
+
+    error,
+    dismissError,
+
+    loadingList,
+    bottomRef,
+    connectionStatus,
+    recovered,
+  } = useChat();
+
+  const isSystemAdmin = isSystemAdminUser(user);
+  const groups = useGroups({ socket, dbUser, isSystemAdmin });
+
+  useEffect(() => {
+    if (!loading && dbUser?._id) void groups.loadGroups();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loading, dbUser?._id]);
+
+  if (loading) return <Loader />;
+
+  return (
+    <>
+      <SelectLanguage
+        open={showLanguagePopup}
+        onOpenChange={setShowLanguagePopup}
+        currentLanguage={dbUser?.language}
+        onLanguageSelect={handleLanguageSelect}
+      />
+
+      <main className="h-dvh min-h-[480px] w-full bg-slate-50 md:p-4 lg:p-6">
+        <div className="mx-auto flex h-full max-w-[1600px] overflow-hidden border-slate-200 bg-white md:rounded-2xl md:border md:shadow-sm">
+          <ChatSidebar
+            mobileChatOpen={mobileChatOpen}
+            listHidden={isListHidden({ mobileChatOpen, groupSelected: Boolean(groups.selected) })}
+            activeTab={activeTab}
+            onTabChange={handleTabChange}
+            conversationsCount={conversations.length}
+            search={search}
+            onSearchChange={setSearch}
+            loadingList={loadingList}
+            visiblePeople={visiblePeople}
+            selectedUser={selectedUser}
+            onSelectPerson={(person) => {
+              groups.close();
+              openChat(person);
+            }}
+            onFindPeople={handleFindPeople}
+            groups={groups.groups}
+            selectedGroupId={groups.selected?._id}
+            groupsBusy={groups.busy}
+            onOpenGroup={groups.open}
+            onRequestJoinGroup={groups.requestJoin}
+            isSystemAdmin={isSystemAdmin}
+            onCreateGroup={groups.createGroup}
+            groupsError={groups.groupsError}
+            groupsLoading={groups.groupsLoading}
+            onRetryGroups={groups.loadGroups}
+            groupsRequestingIds={groups.requestingIds}
+            groupsRequestError={groups.requestError}
+          />
+
+          {groups.selected ? (
+            <GroupWindow
+              detail={groups.detail}
+              turns={groups.turns}
+              joinRequests={groups.joinRequests}
+              isAdmin={groups.isAdmin}
+              isSystemAdmin={isSystemAdmin}
+              currentUserId={groups.currentUserId}
+              currentLanguage={dbUser?.language}
+              speakerStatus={groups.speakerStatus}
+              speaking={groups.speaking}
+              busy={groups.busy}
+              error={groups.error}
+              onClose={groups.close}
+              onLeave={groups.leave}
+              onRaise={groups.raiseHand}
+              onLower={groups.lowerHand}
+              onStart={groups.startSpeaking}
+              onStop={groups.stopSpeaking}
+              onGrant={groups.grantFloor}
+              onEnd={groups.endTurn}
+              onTransfer={groups.transferFloor}
+              onRemove={groups.removeMember}
+              onAssignAdmin={groups.assignAdmin}
+              onDecide={groups.decideJoinRequest}
+              connectionStatus={groups.connectionStatus}
+              recovered={groups.recovered}
+            />
+          ) : (
+            <ChatWindow
+              selectedUser={selectedUser}
+              messages={messages}
+              loadingMessages={loadingMessages}
+              currentUserId={currentUserId}
+              mobileChatOpen={mobileChatOpen}
+              error={error}
+              draft={draft}
+              sending={sending}
+              bottomRef={bottomRef}
+              onBack={closeMobileChat}
+              onDraftChange={setDraft}
+              onSend={handleSend}
+              onSendImage={handleSendImage}
+              onDismissError={dismissError}
+              onExploreMembers={handleFindPeople}
+              onRequestLanguageSetup={() => setShowLanguagePopup(true)}
+              connectionStatus={connectionStatus}
+              recovered={recovered}
+            />
+          )}
+        </div>
+      </main>
+    </>
+  );
+};
+
+export default Chat;

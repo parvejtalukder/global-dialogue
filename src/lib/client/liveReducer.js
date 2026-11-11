@@ -24,13 +24,20 @@ export const mergeSegments = (cur = [], incoming = []) => {
   return [...byIndex.values()].sort((a, b) => a.index - b.index);
 };
 
+// Which of two candidate translations is authoritative. Same revision with an equal text
+// score is decided by how TERMINAL the status is, so a Failed translation can never be
+// masked by a Pending one (and a retry's pending state never resurrects a cleared error).
+const TERMINALITY = (t) => (t.status === "done" ? 2 : t.status === "failed" ? 1 : 0);
+
 export const pickTranslation = (a = {}, b = {}) => {
   const ra = a.revision || 0;
   const rb = b.revision || 0;
   if (rb > ra) return b;
   if (ra > rb) return a;
   const score = (t) => (t.translatedText ? 2 : 0) + (t.status === "done" ? 1 : 0);
-  return score(b) > score(a) ? b : a;
+  if (score(b) > score(a)) return b;
+  if (score(a) > score(b)) return a;
+  return TERMINALITY(b) > TERMINALITY(a) ? b : a;
 };
 
 // ---- PROVISIONAL LIVE PREVIEW ------------------------------------------------
@@ -130,15 +137,26 @@ export const applyLiveMessage = (messages, incoming) => {
   return copy;
 };
 
-// Latest readable translation; falls back to the source transcript while pending.
-// PROGRESSIVE first: sentence translations arrive as the user speaks, long before
-// the reconciled FINAL. A FINAL message always prefers the reconciled translation,
-// so an old segment result can never overwrite Final.
+// Apply ONE ephemeral streaming-translation delta to the matching bubble (targeted by
+// message id). The bubble identity never changes: ONE evolving voice message.
+export const applyLiveDelta = (messages, delta) => {
+  if (!delta || !delta.messageId) return messages;
+  const idx = messages.findIndex((m) => String(m._id) === String(delta.messageId));
+  if (idx === -1) return messages;
+  const copy = messages.slice();
+  const current = copy[idx];
+  copy[idx] = { ...current, liveDelta: mergeTranslationDelta(current.liveDelta, delta) };
+  return copy;
+};
+
+// The newest readable text for a live bubble — committed, otherwise the newest streamed
+// partial output (so the receiver sees text changing WHILE the sender is still speaking).
 export const readableTranslation = (msg) => {
   const tr = (msg && msg.translation) || {};
   const tx = (msg && msg.transcript) || {};
   if (tr.status === "done" && tr.translatedText) return tr.translatedText;
   if (tr.translatedText) return tr.translatedText;
+  if (msg && msg.liveDelta && msg.liveDelta.text) return msg.liveDelta.text;
   const segs = progressiveSegments(msg);
   if (segs.length) return segs.map((s) => s.translatedText).join(" ");
   return tx.originalText || "";
@@ -151,6 +169,64 @@ export const hasReadableTranslation = (msg) =>
 // must be shown as UNCONFIRMED — never as "No speech detected".
 export const isInterimOnlyCancellation = (msg) =>
   Boolean(msg && msg.liveState === "cancelled" && msg.cancelledReason === "interim_only");
+
+// ---- PROGRESSIVE TRANSLATION OUTPUT (ephemeral deltas) -----------------------
+// A partial/streamed translation is identified by (revision, attemptId, seq):
+//   - a NEWER revision always wins;
+//   - within the SAME attempt, seq must strictly increase;
+//   - a NEW attempt at the same revision REPLACES the previous attempt's partial text
+//     (never appends onto it);
+//   - a durable completed translation supersedes the delta for its revision.
+export const mergeTranslationDelta = (cur, delta) => {
+  if (!delta || typeof delta.text !== "string") return cur || null;
+  const next = {
+    revision: Number(delta.revision) || 0,
+    attemptId: String(delta.attemptId || ""),
+    seq: Number(delta.seq) || 0,
+    text: delta.text,
+    done: Boolean(delta.done),
+    at: Date.now(),
+  };
+  if (!cur) return next;
+  const curRev = Number(cur.revision) || 0;
+  if (next.revision > curRev) return next;
+  if (next.revision < curRev) return cur; // obsolete output never regresses
+  // A COMPLETION delta for the same revision carries the finished text, so it replaces
+  // the accumulated partial output even if its sequence is lower.
+  if (next.done && next.text) return next;
+  if (next.attemptId && cur.attemptId && next.attemptId !== cur.attemptId) {
+    return next.seq >= 0 ? next : cur; // new attempt REPLACES the old partial
+  }
+  return next.seq > (Number(cur.seq) || 0) ? next : cur;
+};
+
+export const deltaTranslation = (msg) => (msg && msg.liveDelta ? msg.liveDelta.text || "" : "");
+
+// TRUE when the text a live bubble DISPLAYS comes from the ephemeral streaming delta - i.e.
+// a partial translation that may still change. An authoritative FINAL translation, or a
+// durable translation at/after the delta's revision, supersedes it.
+export const liveDeltaIsNewest = (msg) => {
+  const tr = (msg && msg.translation) || {};
+  const delta = msg && msg.liveDelta;
+  if (!delta || !delta.text) return false;
+  // The reconciled FINAL is authoritative: a late partial can never replace it.
+  if (tr.forState === "final" && tr.status === "done" && tr.translatedText) return false;
+  if (!tr.translatedText) return true; // nothing committed yet: the stream IS the newest text
+  // Otherwise the newer REVISION wins, so the receiver really keeps seeing the translation
+  // stream sentence by sentence while the sender speaks.
+  return (Number(delta.revision) || 0) > (Number(tr.revision) || 0);
+};
+
+// The newest readable text for a live bubble: the streaming delta is used while it is NEWER
+// than the last committed translation, and a completed/authoritative translation always wins
+// over a late or obsolete delta. Nothing is invented when neither exists.
+export const readableLiveText = (msg) => {
+  const tr = (msg && msg.translation) || {};
+  if (tr.translatedText && !liveDeltaIsNewest(msg)) return tr.translatedText;
+  const delta = msg && msg.liveDelta;
+  if (delta && delta.text) return delta.text;
+  return readableTranslation(msg);
+};
 
 // A live translation whose source transcript still contains an UNSTABLE hypothesis is
 // provisional: it is rendered (so the receiver sees updates immediately) and labelled

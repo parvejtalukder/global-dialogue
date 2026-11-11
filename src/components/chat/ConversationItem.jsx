@@ -1,6 +1,7 @@
 "use client";
 
 import { formatTime, getInitials, getPreview } from "@/utils/chatHelpers";
+import { Mic } from "lucide-react";
 import { useState } from "react";
 
 const ConversationItem = ({ person, isSelected, activeTab, onSelect }) => {
@@ -38,10 +39,16 @@ const ConversationItem = ({ person, isSelected, activeTab, onSelect }) => {
             </span>
           )}
         </div>
-        <p className="mt-1 truncate text-xs text-slate-500">
-          {activeTab === "users"
-            ? person.bio || person.email || "Start chatting"
-            : getPreview(person)}
+        <p className="mt-1 flex items-center gap-1 truncate text-xs text-slate-500">
+          {activeTab === "users" ? (
+            person.bio || person.email || "Start chatting"
+          ) : (
+            <>
+              {/* Voice-originated previews carry the same microphone indicator as the bubble. */}
+              {person.lastMessageIsVoice && <Mic className="h-3 w-3 shrink-0 text-slate-400" aria-hidden="true" />}
+              <span className="truncate">{getPreview(person)}</span>
+            </>
+          )}
         </p>
       </div>
     </button>

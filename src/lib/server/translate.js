@@ -1,3 +1,11 @@
+import {
+  extractMessageContent,
+  outputErrorMessage,
+  TRANSLATION_OUTPUT_CODES,
+  TRANSLATION_OUTPUT_CONTRACT,
+  validateTranslationOutput,
+} from "./translationOutput.js";
+
 const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
 
 const MODELS = [
@@ -26,6 +34,7 @@ const buildSystemPrompt = (mode, { segment = false } = {}) =>
       ? "This is a partial cumulative transcript; translate it as-is without inventing an ending for an unfinished sentence."
       : "Translate the complete transcript; keep references and phrasing coherent across the whole message.",
     "Return only the translated message.",
+    TRANSLATION_OUTPUT_CONTRACT,
   ].join(" ");
 
 export const translateText = async (
@@ -147,17 +156,28 @@ export const translateText = async (
       throw fail("provider_truncated", "Translation output was truncated.");
     }
 
-    const translatedText =
-      choice && choice.message && typeof choice.message.content === "string"
-        ? choice.message.content.trim()
-        : "";
-
-    if (!translatedText) {
-      console.error("Empty translation response:", { finishReason });
-      throw fail("provider_empty", "Translation provider returned empty text.");
+    // Reasoning channels are read SEPARATELY and are never merged into the translation.
+    const extracted = extractMessageContent(choice && choice.message);
+    const validated = validateTranslationOutput(extracted.content, {
+      sourceText: text,
+      finishReason,
+      hasReasoning: extracted.hasReasoning,
+      source,
+      target,
+    });
+    if (!validated.ok) {
+      // Safe diagnostics only: category + shape flags. Never the provider text.
+      console.error("OpenRouter output rejected:", {
+        code: validated.code,
+        hasReasoning: extracted.hasReasoning,
+        reasoningLength: extracted.reasoningLength,
+        contentLength: extracted.content.length,
+        finishReason: finishReason || null,
+      });
+      throw fail(validated.code || TRANSLATION_OUTPUT_CODES.invalid, outputErrorMessage(validated.code));
     }
 
-    return translatedText;
+    return validated.text;
   } catch (error) {
     if (error && error.name === "AbortError") {
       throw fail("provider_timeout", "Translation request timed out.");

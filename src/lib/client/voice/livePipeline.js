@@ -49,6 +49,10 @@ export const createLivePipeline = (deps = {}) => {
   let revision = 0;
   let ackRevision = 0;
   let ackText = "";
+  // Identity includes the CONFIRMED/PROVISIONAL SPLIT: a hypothesis that becomes
+  // confirmed must still be submitted even when the combined text is byte-identical.
+  let ackSignature = "";
+  const signature = () => `${confirmed}\u0000${interim}`;
   let inFlight = false;
   let pendingDirty = false;
   let chunkIndex = 0;
@@ -58,6 +62,15 @@ export const createLivePipeline = (deps = {}) => {
   let stopped = true;
   let sends = 0;
   let lastOutcome = "idle";
+  // ---- SEND / FINALIZATION HANDOFF ---------------------------------------------------
+  // draining: capture has been stopped by the Send trigger, but results the engine DRAINS
+  //           on the way out (the last recognized phrase) are still accumulated, so the
+  //           locked transcript is the COMPLETE source transcript. No new provider work is
+  //           scheduled while draining - the final request carries the locked transcript.
+  // locked:   the transcript is frozen. Nothing after this point may mutate what was sent,
+  //           so a late or re-emitted result can never rewrite the submitted source.
+  let draining = false;
+  let locked = false;
 
   const provisionalText = () => [carryover, interim].filter(Boolean).join(" ").trim();
   const combined = () => composeCoveredWindow({ confirmed, interim: provisionalText() });
@@ -74,6 +87,7 @@ export const createLivePipeline = (deps = {}) => {
     revision = 0;
     ackRevision = 0;
     ackText = "";
+    ackSignature = "";
     inFlight = false;
     pendingDirty = false;
     chunkIndex = 0;
@@ -82,6 +96,8 @@ export const createLivePipeline = (deps = {}) => {
     stopped = false;
     sends = 0;
     lastOutcome = "idle";
+    draining = false;
+    locked = false;
     if (retryTimer) clearTimer(retryTimer);
     retryTimer = null;
   };
@@ -93,7 +109,9 @@ export const createLivePipeline = (deps = {}) => {
     if (!text) return;
     // Content/revision identity — NOT length: an identical resend is skipped, a
     // same-length correction is not.
-    if (text === ackText && !pendingDirty) return;
+    // Content/revision identity — NOT length: an identical resend is skipped, a
+    // same-length correction is not, and a confirmed/provisional change always submits.
+    if (signature() === ackSignature && !pendingDirty) return;
     if (inFlight) {
       pendingDirty = true; // retain ONLY the newest pending cumulative transcript
       return;
@@ -123,6 +141,7 @@ export const createLivePipeline = (deps = {}) => {
         if (!isBound(bSession, bGen)) return; // a new recording replaced us
         ackRevision = rev;
         ackText = job.text;
+        ackSignature = signature();
         ok = true;
         lastOutcome = "ack";
         onAck({ revision: rev, text: job.text, attempt });
@@ -211,7 +230,7 @@ export const createLivePipeline = (deps = {}) => {
 
   // ---- recognition input -----------------------------------------------------------
   const pushEvent = ({ gen, finals = [], hypothesis = "", instance = 0 } = {}) => {
-    if (stopped) return { changed: false };
+    if (stopped || locked) return { changed: false };
     if (gen != null && Number(gen) !== generation) return { changed: false, stale: true };
     let changed = false;
     for (const f of finals) {
@@ -236,6 +255,9 @@ export const createLivePipeline = (deps = {}) => {
     if (!changed) return { changed: false }; // unchanged content: no request, no timer
     onTranscript(confirmed);
     onInterim(interim);
+    // While draining (Send already pressed) the drained results JOIN the transcript that is
+    // about to be locked - no rollover, no scheduling: the final request carries this text.
+    if (draining) return { changed: true, drained: true };
     rollover();
     schedule(); // EVENT-DRIVEN: no timer, no interval, no sentence gate
     return { changed: true };
@@ -243,8 +265,44 @@ export const createLivePipeline = (deps = {}) => {
 
   // Stop issuing new work. The server already holds the newest hypothesis because every
   // change was sent event-driven — nothing is silently discarded here.
+  // SEND step 1 - STOP SCHEDULING, KEEP ACCUMULATING.
+  // Called the moment Send/Stop is pressed: no newer cumulative PATCH is started (the final
+  // request supersedes it) and no rollover chunk is dispatched, but the recognizer's DRAINED
+  // results still land in `confirmed`/`interim`, so nothing recognized is lost.
+  const beginDrain = () => {
+    if (locked) return false;
+    draining = true;
+    pendingDirty = false;
+    if (retryTimer) clearTimer(retryTimer);
+    retryTimer = null;
+    return true;
+  };
+
+  // SEND step 2 - LOCK IN THE COMPLETE SOURCE TRANSCRIPT.
+  // Returns the immutable snapshot the caller hands to the translation/submission API, and
+  // freezes the buffer: any later pushEvent is ignored, so the text that was submitted can
+  // never be rewritten by a late or re-emitted recognition result.
+  const lock = () => {
+    draining = false;
+    locked = true;
+    stopped = true;
+    pendingDirty = false;
+    if (retryTimer) clearTimer(retryTimer);
+    retryTimer = null;
+    return {
+      originalText: fullText(),
+      provisionalText: provisionalText(),
+      revision,
+      confirmed,
+      covered,
+      interim,
+      lockedAt: now(),
+    };
+  };
+
   const stop = () => {
     stopped = true;
+    draining = false;
     pendingDirty = false;
     if (retryTimer) clearTimer(retryTimer);
     retryTimer = null;
@@ -265,6 +323,8 @@ export const createLivePipeline = (deps = {}) => {
     begin,
     pushEvent,
     stop,
+    beginDrain,
+    lock,
     schedule,
     carryHypothesis,
     provisionalText,
@@ -288,6 +348,8 @@ export const createLivePipeline = (deps = {}) => {
       chunkIndex,
       sends,
       stopped,
+      draining,
+      locked,
       lastOutcome,
     }),
   };

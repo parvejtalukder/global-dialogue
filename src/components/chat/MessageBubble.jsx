@@ -6,7 +6,8 @@ import MessageImage from "@/components/chat/MessageImage";
 import { resolveImageSources } from "@/lib/client/messages";
 import {
   liveLabel,
-  readableTranslation,
+  liveDeltaIsNewest,
+  readableLiveText,
   hasReadableTranslation,
   isTranslationFailed,
   isTranslationStale,
@@ -38,8 +39,11 @@ const MessageBubble = ({ message, currentUserId }) => {
     const liveText = isLive
       ? isMine
         ? (message.transcript && message.transcript.originalText) || ""
-        : readableTranslation(message)
+        : readableLiveText(message)
       : "";
+    // Streamed partial output is explicitly "may change" while it is what the receiver is
+    // reading (a NEWER delta than the last committed translation).
+    const showingPartial = isLive && !isMine && liveDeltaIsNewest(message);
 
     const text = isLive
       ? liveText
@@ -111,6 +115,10 @@ const MessageBubble = ({ message, currentUserId }) => {
           >
             {text || placeholder}
           </p>
+        )}
+
+        {liveText && showingPartial && (
+          <p className="mt-1 text-[10px] italic opacity-80">Live — may change.</p>
         )}
 
         {isLive && !isMine && liveText && isInterimOnlyCancellation(message) && (

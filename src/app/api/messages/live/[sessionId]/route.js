@@ -1,14 +1,15 @@
-import { verifyFirebaseToken } from "@/lib/server/auth";
+﻿import { verifyFirebaseToken } from "@/lib/server/auth";
 import { getDB } from "@/lib/server/db";
 import { ApiError, handleApiError, json } from "@/lib/server/http";
 import { createLiveService, LIVE_MAX_TEXT, publicLiveMessage } from "@/lib/server/live";
 import { getIO } from "@/lib/server/socket";
 import { translateText } from "@/lib/server/translate";
+import { translateTextStream } from "@/lib/server/translateStream";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
-const svc = () => createLiveService({ getDB, translateText, getIO });
+const svc = () => createLiveService({ getDB, translateText, streamTranslate: translateTextStream, getIO });
 const STATUS = {
   stale: 409,
   conflict: 409,

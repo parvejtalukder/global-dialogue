@@ -1,14 +1,17 @@
-import { verifyFirebaseToken } from "@/lib/server/auth";
+﻿import { verifyFirebaseToken } from "@/lib/server/auth";
 import { getDB } from "@/lib/server/db";
 import { ApiError, handleApiError, json } from "@/lib/server/http";
 import { createLiveService, LIVE_MAX_TEXT, publicLiveMessage } from "@/lib/server/live";
 import { getIO } from "@/lib/server/socket";
 import { translateText } from "@/lib/server/translate";
+import { translateTextStream } from "@/lib/server/translateStream";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
+// The corrected transcript is re-translated WITHIN this invocation (durable on serverless).
+export const maxDuration = 60;
 
-const svc = () => createLiveService({ getDB, translateText, getIO });
+const svc = () => createLiveService({ getDB, translateText, streamTranslate: translateTextStream, getIO });
 const STATUS = { forbidden: 403, not_found: 404, stale: 409, not_correctable: 409 };
 
 export async function POST(request, { params }) {
@@ -36,6 +39,8 @@ export async function POST(request, { params }) {
       sessionId,
       revision,
       originalText: originalText.trim(),
+      // Complete the re-translation within THIS request (same durability rule as /finalize).
+      awaitFinal: true,
     });
     if (res.outcome === "finalizing") {
       return json(

@@ -1,4 +1,4 @@
-import { verifyFirebaseToken } from "@/lib/server/auth";
+﻿import { verifyFirebaseToken } from "@/lib/server/auth";
 import { getDB } from "@/lib/server/db";
 import { ApiError, handleApiError, json } from "@/lib/server/http";
 import {
@@ -9,16 +9,17 @@ import {
 } from "@/lib/server/live";
 import { getIO } from "@/lib/server/socket";
 import { translateText } from "@/lib/server/translate";
+import { translateTextStream } from "@/lib/server/translateStream";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 export const maxDuration = 60;
 
-const svc = () => createLiveService({ getDB, translateText, getIO });
+const svc = () => createLiveService({ getDB, translateText, streamTranslate: translateTextStream, getIO });
 
 // POST /api/messages/live/:sessionId/preview
 // PROVISIONAL live preview: a bounded, replaceable translation of the UNCOMMITTED
-// tail, so the receiver sees translated text WHILE the sender is still speaking —
+// tail, so the receiver sees translated text WHILE the sender is still speaking â€”
 // even on engines that delay `isFinal`. It is never the confirmed transcript: it is
 // stored in its own single replaceable slot and superseded by segments/Final.
 export async function POST(request, { params }) {
@@ -29,7 +30,7 @@ export async function POST(request, { params }) {
 
     const revision = Number(body.revision);
     const provisionalText = typeof body.provisionalText === "string" ? body.provisionalText : "";
-    // Bounded prior context (source side only) — never the whole transcript.
+    // Bounded prior context (source side only) â€” never the whole transcript.
     const context = typeof body.context === "string" ? body.context.slice(-600) : "";
 
     if (!Number.isInteger(revision) || revision < 1) {

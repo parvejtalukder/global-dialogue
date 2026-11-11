@@ -19,6 +19,7 @@ export const formatTime = (value) => {
 
 export const getPreview = (person) => 
     person.lastMessageIsImage ? "Photo" 
+    : person.lastMessageIsVoice ? (person.lastMessage || "Voice message")
     : person.lastMessage || "Start a conversation";
 
 export const getInitials = (name) =>

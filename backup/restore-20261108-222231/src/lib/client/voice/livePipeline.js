@@ -1,0 +1,303 @@
+﻿// EVENT-DRIVEN P2P live translation pipeline (pure JS, dependency-injected).
+//
+// CONTRACT
+//   - A CHANGED recognition result (including `isFinal:false`) schedules translation
+//     IMMEDIATELY â€” there is no interval, no debounce timer, no sentence-final gate,
+//     and no Stop requirement.
+//   - Backpressure is explicit: at most ONE request in flight, and only the NEWEST
+//     pending cumulative transcript is retained. Pending work starts as soon as the
+//     active work completes (no timer), so work is never starved and no unbounded
+//     backlog can build.
+//   - Identity is never based on text length: content/revision identity decides whether
+//     work is skipped, so a SAME-LENGTH correction is still processed.
+//
+// RECOGNITION ACCUMULATION
+//   - `confirmed` : stable (isFinal) text only â€” never an unstable hypothesis.
+//   - `interim`   : the current hypothesis; a new hypothesis REPLACES the previous one
+//                   (never appended), so re-emitted events cannot duplicate words.
+//   - Final results are identified by (generation, resultIndex): a re-emitted index is
+//     ignored, while a legitimately repeated phrase (a NEW index) is preserved.
+import { MAX_LIVE_TEXT, ROLLOVER_CHARS, composeCoveredWindow, planRollover } from "./pipelinePolicy.js";
+
+export const MAX_LIVE_ATTEMPTS = 3;
+
+export const createLivePipeline = (deps = {}) => {
+  const apiFetch = deps.apiFetch;
+  const now = deps.now || (() => Date.now());
+  const setTimer = deps.setTimer || setTimeout;
+  const clearTimer = deps.clearTimer || clearTimeout;
+  const onTranscript = deps.onTranscript || (() => {});
+  const onInterim = deps.onInterim || (() => {});
+  const onStatus = deps.onStatus || (() => {});
+  const onAck = deps.onAck || (() => {});
+  const onChunk = deps.onChunk || (() => Promise.resolve());
+  const onError = deps.onError || (() => {});
+  const maxAttempts = deps.maxAttempts || MAX_LIVE_ATTEMPTS;
+  const rolloverChars = deps.rolloverChars || ROLLOVER_CHARS;
+
+  let session = "";
+  let generation = 0;
+  let confirmed = "";
+  let interim = "";
+  // PROVISIONAL CARRY-OVER: when recognition is resumed inside one recording, the
+  // hypothesis recognized by the PREVIOUS engine instance is kept here so continued
+  // speech never loses the words that were already (unconfirmed) spoken. It is never
+  // promoted to `confirmed`: it stays provisional until the engine confirms it.
+  let carryover = "";
+  let covered = ""; // already-covered ordered prefix (rollover) â€” kept for full coverage
+  let seen = new Set();
+  let revision = 0;
+  let ackRevision = 0;
+  let ackText = "";
+  // Identity includes the CONFIRMED/PROVISIONAL SPLIT: a hypothesis that becomes
+  // confirmed must still be submitted even when the combined text is byte-identical.
+  let ackSignature = "";
+  const signature = () => `${confirmed}\u0000${interim}`;
+  let inFlight = false;
+  let pendingDirty = false;
+  let chunkIndex = 0;
+  let chunkWork = new Set();
+  let retryTimer = null;
+  let backoffUntil = 0;
+  let stopped = true;
+  let sends = 0;
+  let lastOutcome = "idle";
+
+  const provisionalText = () => [carryover, interim].filter(Boolean).join(" ").trim();
+  const combined = () => composeCoveredWindow({ confirmed, interim: provisionalText() });
+  const isBound = (bSession, bGen) => !stopped && bSession === session && bGen === generation;
+
+  const begin = ({ sessionId, gen }) => {
+    session = String(sessionId || "");
+    generation = Number(gen) || 0;
+    confirmed = "";
+    interim = "";
+    carryover = "";
+    covered = "";
+    seen = new Set();
+    revision = 0;
+    ackRevision = 0;
+    ackText = "";
+    ackSignature = "";
+    inFlight = false;
+    pendingDirty = false;
+    chunkIndex = 0;
+    chunkWork = new Set();
+    backoffUntil = 0;
+    stopped = false;
+    sends = 0;
+    lastOutcome = "idle";
+    if (retryTimer) clearTimer(retryTimer);
+    retryTimer = null;
+  };
+
+  // ---- the ONE scheduling decision -------------------------------------------------
+  const schedule = () => {
+    if (stopped || !session) return;
+    const text = combined();
+    if (!text) return;
+    // Content/revision identity â€” NOT length: an identical resend is skipped, a
+    // same-length correction is not.
+    // Content/revision identity â€” NOT length: an identical resend is skipped, a
+    // same-length correction is not, and a confirmed/provisional change always submits.
+    if (signature() === ackSignature && !pendingDirty) return;
+    if (inFlight) {
+      pendingDirty = true; // retain ONLY the newest pending cumulative transcript
+      return;
+    }
+    void run({ text, provisional: provisionalText() });
+  };
+
+  const run = async (job) => {
+    inFlight = true;
+    const bSession = session;
+    const bGen = generation;
+    let ok = false;
+    for (let attempt = 0; attempt < maxAttempts && !stopped; attempt += 1) {
+      const rev = ++revision;
+      try {
+        await apiFetch({
+          path: `/messages/live/${encodeURIComponent(bSession)}`,
+          method: "PATCH",
+          body: JSON.stringify({
+            revision: rev,
+            originalText: confirmed,
+            // The unstable hypothesis travels SEPARATELY, so the server can never
+            // mistake it for confirmed recognition.
+            provisionalText: job.provisional || "",
+          }),
+        });
+        if (!isBound(bSession, bGen)) return; // a new recording replaced us
+        ackRevision = rev;
+        ackText = job.text;
+        ackSignature = signature();
+        ok = true;
+        lastOutcome = "ack";
+        onAck({ revision: rev, text: job.text, attempt });
+        break;
+      } catch (error) {
+        if (!isBound(bSession, bGen)) return; // validate identity AFTER the await
+        const status = error && error.status;
+        // HTTP 429 = provider backpressure: wait the bounded Retry-After before the next
+        // attempt / pending work. Never a per-word retry storm.
+        if (status === 429) {
+          const wait = Math.min(2000, Number(error.retryAfterMs) || 800);
+          backoffUntil = now() + wait;
+          lastOutcome = "backpressure";
+          onStatus("backpressure", { waitMs: wait });
+        }
+        const retryable = status == null || status >= 500 || status === 429;
+        if (!retryable || attempt === maxAttempts - 1) {
+          lastOutcome = "failed";
+          onError(error);
+          break;
+        }
+        // Honour the provider's backpressure window BEFORE retrying (bounded).
+        const waitFor = Math.max(0, backoffUntil - now());
+        if (waitFor > 0) {
+          onStatus("retry_scheduled", { waitMs: waitFor });
+          await waitForMs(waitFor);
+          if (!isBound(bSession, bGen)) return;
+        }
+      }
+    }
+    inFlight = false;
+    sends += 1;
+    if (!isBound(bSession, bGen)) return;
+    // Start the newest pending work IMMEDIATELY (no timer) when active work completes.
+    drain();
+    if (!ok && lastOutcome === "failed") onStatus("degraded", {});
+  };
+
+  // Bounded wait helper (uses the injected timer factory only â€” never a busy loop).
+  const waitForMs = (ms) =>
+    new Promise((resolve) => {
+      retryTimer = setTimer(() => {
+        retryTimer = null;
+        resolve();
+      }, ms);
+    });
+
+  const drain = () => {
+    if (stopped || inFlight || !pendingDirty) return;
+    pendingDirty = false;
+    const text = combined();
+    if (!text || text === ackText) return;
+    const wait = backoffUntil - now();
+    if (wait > 0) {
+      if (retryTimer) clearTimer(retryTimer);
+      retryTimer = setTimer(() => {
+        retryTimer = null;
+        drain();
+      }, wait);
+      return;
+    }
+    void run({ text, provisional: provisionalText() });
+  };
+
+
+  // Bounded, SIZE-triggered rollover. NOT sentence/punctuation triggered: it exists only
+  // so indefinite speech keeps updating the receiver without the transcript being
+  // silently cut. The closed prefix is translated once, in order (never duplicated).
+  const rollover = () => {
+    const plan = planRollover({ confirmed, interim, maxChars: rolloverChars });
+    if (!plan) return;
+    covered = covered ? `${covered} ${plan.closed}` : plan.closed;
+    confirmed = plan.rest;
+    const work = Promise.resolve(
+      onChunk({ index: chunkIndex, text: plan.closed, context: covered.slice(-600) })
+    ).catch((error) => {
+      // A failed closed-prefix translation is surfaced, never silently dropped.
+      lastOutcome = "chunk_failed";
+      onError(error);
+    });
+    chunkIndex += 1;
+    chunkWork.add(work);
+    void work.finally(() => chunkWork.delete(work));
+    if (plan.closed.length > MAX_LIVE_TEXT) onStatus("transcript_capped", { chars: plan.closed.length });
+  };
+
+  // ---- recognition input -----------------------------------------------------------
+  const pushEvent = ({ gen, finals = [], hypothesis = "", instance = 0 } = {}) => {
+    if (stopped) return { changed: false };
+    if (gen != null && Number(gen) !== generation) return { changed: false, stale: true };
+    let changed = false;
+    for (const f of finals) {
+      // Keyed by (session generation, recognizer INSTANCE, result index): a re-emitted
+      // event is skipped, while the SAME index from a restarted recognizer instance
+      // (bounded continuation inside one recording) is a NEW result and is kept.
+      const key = `${generation}:${instance}:${f.index}`;
+      if (seen.has(key)) continue; // re-emitted event: never duplicate words
+      seen.add(key);
+      const clean = String(f.text || "").replace(/\s+/g, " ").trim();
+      if (clean) {
+        confirmed = confirmed ? `${confirmed} ${clean}` : clean;
+        changed = true;
+      }
+    }
+    // The hypothesis REPLACES the previous hypothesis (a revision, not an append).
+    const nextHypothesis = String(hypothesis || "").replace(/\s+/g, " ").trim();
+    if (nextHypothesis !== interim) {
+      interim = nextHypothesis;
+      changed = true;
+    }
+    if (!changed) return { changed: false }; // unchanged content: no request, no timer
+    onTranscript(confirmed);
+    onInterim(interim);
+    rollover();
+    schedule(); // EVENT-DRIVEN: no timer, no interval, no sentence gate
+    return { changed: true };
+  };
+
+  // Stop issuing new work. The server already holds the newest hypothesis because every
+  // change was sent event-driven â€” nothing is silently discarded here.
+  const stop = () => {
+    stopped = true;
+    pendingDirty = false;
+    if (retryTimer) clearTimer(retryTimer);
+    retryTimer = null;
+  };
+
+  // Called by the controller right before resuming recognition: the current hypothesis
+  // becomes a carried provisional prefix so continued speech cannot lose it.
+  const carryHypothesis = () => {
+    const text = interim.trim();
+    interim = "";
+    if (text) carryover = carryover ? `${carryover} ${text}`.trim() : text;
+    return carryover;
+  };
+
+  const fullText = () => [covered, confirmed].filter(Boolean).join(" ").trim();
+
+  return {
+    begin,
+    pushEvent,
+    stop,
+    schedule,
+    carryHypothesis,
+    provisionalText,
+    fullText,
+    combinedText: () => (provisionalText() ? `${fullText()} ${provisionalText()}`.trim() : fullText()),
+    // Bounded wait hook for finalization: never indefinite, never silent.
+    settled: () => Promise.all([...chunkWork]),
+    snapshot: () => ({
+      session,
+      generation,
+      revision,
+      ackRevision,
+      ackText,
+      inFlight,
+      pending: pendingDirty,
+      confirmed,
+      interim,
+      carryover,
+      provisional: provisionalText(),
+      covered,
+      chunkIndex,
+      sends,
+      stopped,
+      lastOutcome,
+    }),
+  };
+};
+

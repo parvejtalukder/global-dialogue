@@ -37,16 +37,34 @@ export async function GET(request) {
                 "$senderId",
               ],
             },
+            // Voice-originated messages (`kind: "live"`, `inputType: "voice"`) carry their
+            // text in transcript/translation, NOT in textMessage. Without these fallbacks a
+            // voice message produced an EMPTY conversation preview (the sidebar showed
+            // "Start a conversation" for a conversation that had just received one).
             lastMessage: {
               $cond: [
                 { $eq: ["$senderId", currentUser._id] },
                 {
-                  $ifNull: ["$textMessage.originalText", null],
+                  // The sender reads back their own words (the original transcript).
+                  $ifNull: ["$textMessage.originalText", "$transcript.originalText"],
                 },
                 {
+                  // The receiver sees the translation of the receiver's language, or - while
+                  // the translation is still pending - the source transcript, exactly like a
+                  // typed message whose translation has not landed yet.
                   $ifNull: [
                     "$textMessage.translatedText",
-                    "$textMessage.originalText",
+                    {
+                      $ifNull: [
+                        "$textMessage.originalText",
+                        {
+                          $ifNull: [
+                            "$translation.translatedText",
+                            "$transcript.originalText",
+                          ],
+                        },
+                      ],
+                    },
                   ],
                 },
               ],
@@ -73,6 +91,11 @@ export async function GET(request) {
                   { $ne: [{ $ifNull: ["$imageMessage", null] }, null] },
                 ],
               },
+            },
+            // Voice-originated: the record is a live voice session (`kind: "live"`), which is
+            // what the client uses to label the preview with the microphone indicator.
+            lastMessageIsVoice: {
+              $first: { $eq: [{ $ifNull: ["$kind", null] }, "live"] },
             },
           },
         },
@@ -102,6 +125,7 @@ export async function GET(request) {
               ],
             },
             lastMessageIsImage: 1,
+            lastMessageIsVoice: 1,
             lastMessageSenderId: 1,
           },
         },

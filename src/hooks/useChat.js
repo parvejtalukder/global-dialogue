@@ -3,7 +3,7 @@
 import useAuth from "@/hooks/useAuth";
 import useChatSocket from "@/hooks/useChatSocket";
 import apiFetch from "@/utils/apiFetch";
-import { applyLiveMessage } from "@/lib/client/liveReducer";
+import { applyLiveDelta, applyLiveMessage } from "@/lib/client/liveReducer";
 import { uniqueMessages, mergeMessages } from "@/lib/client/messages";
 import { getId, getPreview } from "@/utils/chatHelpers";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -32,6 +32,9 @@ const useChat = () => {
     const requestIdRef = useRef(0);
     const activeChatIdRef = useRef("");
     const messagesRef = useRef([]);
+    // Message ids whose settled voice preview has already been folded into the conversation
+    // list, so a live session refreshes the sidebar at most once.
+    const refreshedLiveIdsRef = useRef(new Set());
 
     // Cursor source for bounded DM catch-up after a (re)connect.
     useEffect(() => {
@@ -168,6 +171,26 @@ const useChat = () => {
       const handleLiveMessage = (incoming) => {
         if (!belongsToOpenConversation(incoming)) return;
         setMessages((previous) => applyLiveMessage(previous, incoming));
+        // A voice message contributes its preview to the conversation list ONLY once it is
+        // settled (the text is stable then), and the list is refreshed AT MOST ONCE per
+        // message so a live session's many intermediate snapshots cannot hammer the API.
+        const settled =
+          incoming?.liveState === "final" ||
+          incoming?.liveState === "failed" ||
+          incoming?.liveState === "interrupted" ||
+          incoming?.liveState === "cancelled";
+        const key = String(incoming?._id ?? "");
+        if (settled && key && !refreshedLiveIdsRef.current.has(key)) {
+          refreshedLiveIdsRef.current.add(key);
+          loadConversations().catch(() => {});
+        }
+      };
+
+      // PROGRESSIVE translation output: the receiver's bubble updates WHILE the sender is
+      // still speaking. Targeted by message id, ordered by (revision, attempt, seq).
+      const handleLiveDelta = (delta) => {
+        if (!delta || !delta.messageId) return;
+        setMessages((previous) => applyLiveDelta(previous, delta));
       };
 
       // BOUNDED missed-update recovery: (updatedAt, id) cursor + pagination, so a
@@ -214,6 +237,7 @@ const useChat = () => {
       socket.on("messageTranslated", handleMessageTranslated);
       socket.on("messageTranslationFailed", handleMessageTranslationFailed);
       socket.on("liveMessage", handleLiveMessage);
+      socket.on("liveTranslationDelta", handleLiveDelta);
       socket.on("connect", handleConnect);
       socket.on("disconnect", handleDisconnect);
       socket.on("connect_error", handleConnectError);
@@ -223,6 +247,7 @@ const useChat = () => {
         socket.off("messageTranslated", handleMessageTranslated);
         socket.off("messageTranslationFailed", handleMessageTranslationFailed);
         socket.off("liveMessage", handleLiveMessage);
+        socket.off("liveTranslationDelta", handleLiveDelta);
         socket.off("connect", handleConnect);
         socket.off("disconnect", handleDisconnect);
         socket.off("connect_error", handleConnectError);

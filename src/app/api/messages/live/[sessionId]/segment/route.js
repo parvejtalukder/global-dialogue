@@ -1,15 +1,16 @@
-import { verifyFirebaseToken } from "@/lib/server/auth";
+﻿import { verifyFirebaseToken } from "@/lib/server/auth";
 import { getDB } from "@/lib/server/db";
 import { ApiError, handleApiError, json } from "@/lib/server/http";
 import { createLiveService, LIVE_MAX_TEXT, publicLiveMessage } from "@/lib/server/live";
 import { getIO } from "@/lib/server/socket";
 import { translateText } from "@/lib/server/translate";
+import { translateTextStream } from "@/lib/server/translateStream";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 export const maxDuration = 60;
 
-const svc = () => createLiveService({ getDB, translateText, getIO });
+const svc = () => createLiveService({ getDB, translateText, streamTranslate: translateTextStream, getIO });
 
 // POST /api/messages/live/:sessionId/segment
 // PROGRESSIVE per-sentence translation: one committed sentence/segment at a time,
@@ -23,7 +24,7 @@ export async function POST(request, { params }) {
     const index = Number(body.index);
     const revision = Number(body.revision);
     const text = typeof body.segmentText === "string" ? body.segmentText : "";
-    // Bounded prior context (source side only) — never the whole transcript.
+    // Bounded prior context (source side only) â€” never the whole transcript.
     const context = typeof body.context === "string" ? body.context.slice(-600) : "";
 
     if (!Number.isInteger(index) || index < 0 || index > 999) {

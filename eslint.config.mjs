@@ -10,7 +10,11 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // Local restore/safety backups contain COPIES of src/**; linting them doubles every
+    // warning without analysing a single linted build input.
+    "backup/**",
   ]),
 ]);
+
 
 export default eslintConfig;

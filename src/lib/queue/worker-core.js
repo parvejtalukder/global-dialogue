@@ -94,8 +94,11 @@ export async function processIntent({ intentId, deps }) {
     }
     const tr = message.transcript || {};
     text = tr.originalText;
-    source = tr.senderLanguage;
-    target = tr.receiverLanguage;
+    // The DURABLE translation target resolved when the session was finalized (the recipient's
+    // preferred language at that moment). Sessions created before the target was persisted fall
+    // back to the session snapshot, so a replay is never left without a target.
+    source = (message.translation && message.translation.sourceLanguage) || tr.senderLanguage;
+    target = (message.translation && message.translation.targetLanguage) || tr.receiverLanguage;
     mode = intent.forState === "final" ? "final" : "live";
     apply = (translatedText, status, errorCode) =>
       applyLive({ intent, translatedText, status, errorCode });

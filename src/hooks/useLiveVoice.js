@@ -3,7 +3,6 @@
 /* eslint-disable react-hooks/exhaustive-deps, react-hooks/set-state-in-effect */
 import { useCallback, useEffect, useRef, useState } from "react";
 import apiFetch from "@/utils/apiFetch";
-import { toSpeechLocale } from "@/lib/speech/languages";
 import {
   canStart,
   classifySpeechError,
@@ -13,6 +12,7 @@ import {
   shouldStopForVisibility,
   VOICE_STAGE,
 } from "@/lib/client/voice/recognition";
+import { toSpeechLocale } from "@/lib/speech/languages";
 import { createLivePipeline } from "@/lib/client/voice/livePipeline";
 import { recordVoiceEvent, voiceDiagnosticsSnapshot } from "@/lib/client/voice/diagnostics";
 import {
@@ -33,6 +33,11 @@ const newId = () =>
   `s-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 
 export default function useLiveVoice({ receiverId, senderLanguage }) {
+  // Recognition runs in the BROWSER (SpeechRecognition / webkitSpeechRecognition); no audio
+  // or credential ever leaves the client. The recognition language is the SENDER's saved DB
+  // language, mapped to a browser locale (see src/lib/speech/languages.js). A locale the
+  // browser does not support surfaces as a distinct `language-not-supported` error — never a
+  // silent English fallback.
   const speechLocale = toSpeechLocale(senderLanguage);
   const localeReady = Boolean(speechLocale);
 
@@ -65,6 +70,10 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
       done: false,
       terminal: false,
       finalizeSent: false,
+      // ---- SEND trigger bookkeeping (Send and Stop share ONE handoff path) --------------
+      sending: false, // a Send is already in progress: a second press can never double-send
+      stopRequested: false, // Send pressed while the session was still being created
+      locked: null, // the FROZEN source transcript handed to the translation API
       pollTimer: null,
       pollDeadline: 0,
       updateTimer: null,
@@ -75,6 +84,9 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
       // The ONE event-driven live translation pipeline owns recognition accumulation,
       // revision assignment and backpressure (lib/client/voice/livePipeline.js).
       pipeline: null,
+      // Kept for the browser recognizer instance of THIS recording (assigned in start()).
+      voice: null,
+      recogErrorCode: "",
       interimText: "",
       // Bounded prior context for size-rollover chunks (source side only).
       segmentContext: "",
@@ -118,7 +130,7 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
     s.pollTimer = null;
   };
 
-  // A confirmation deadline means UNCONFIRMED â€” NEVER a server-side Failed state.
+  // A confirmation deadline means UNCONFIRMED — NEVER a server-side Failed state.
   const armFinalizeWatchdog = useCallback(() => {
     s.confirmStartedAt = Date.now();
     if (s.finalizeWatchdog) clearTimeout(s.finalizeWatchdog);
@@ -246,7 +258,19 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
   const settlePipeline = useCallback(async () => {
     const p = s.pipeline;
     if (!p) return;
-    await Promise.race([p.settled(), new Promise((resolve) => setTimeout(resolve, 4000))]);
+    // Bounded wait for pending segment work. The fallback timer is CLEARED as soon as the
+    // pipeline settles, so a finalized recording never leaves a live timer (or an event
+    // loop that stays busy for seconds) behind it.
+    let fallback = null;
+    const deadline = new Promise((resolve) => {
+      fallback = setTimeout(resolve, 4000);
+    });
+    try {
+      await Promise.race([p.settled(), deadline]);
+    } finally {
+      if (fallback) clearTimeout(fallback);
+      fallback = null;
+    }
   }, []);
 
   // ---- THE event-driven live translation pipeline -------------------------------
@@ -254,7 +278,7 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
   // recording. It owns recognition accumulation, revision assignment, ONE active
   // request + newest-pending backpressure, bounded retries and 429 handling.
   //
-  // A changed recognition result â€” INCLUDING `isFinal:false` â€” is submitted IMMEDIATELY:
+  // A changed recognition result — INCLUDING `isFinal:false` — is submitted IMMEDIATELY:
   // no interval, no debounce timer, no sentence/punctuation gate, no Stop requirement.
   const beginPipeline = useCallback(
     ({ sessionId, gen }) => {
@@ -286,11 +310,14 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
   const finalize = useCallback(async () => {
     if (!s.session || s.finalizeSent) return;
     s.finalizeSent = true;
-    // No NEW recognition work may start. The newest hypothesis is ALREADY on the server
-    // because every change was submitted event-driven — interim-only speech therefore
-    // needs no special flush path.
-    if (s.pipeline) s.pipeline.stop();
-    // Coordinate pending closed-prefix (rollover) work with finalization: bounded, and a
+    // 3) LOCK IN THE COMPLETE SOURCE TRANSCRIPT. The snapshot is taken ONCE, here, and used
+    // for the handoff below - so a late/duplicate/re-emitted recognition result can never
+    // change the text that is submitted. lock() also stops all further scheduling.
+    if (s.pipeline && !s.locked) s.locked = s.pipeline.lock();
+    // No NEW recognition work may start now. The newest hypothesis is ALREADY on the server
+    // because every change was submitted event-driven, so interim-only speech needs no
+    // special flush path - lock() above froze the transcript handed off below, and
+    // coordinate pending closed-prefix (rollover) work with finalization: bounded, and a
     // failure is surfaced rather than silently producing an incomplete transcript.
     await settlePipeline();
     if (s.pipeline && s.pipeline.snapshot().lastOutcome === "chunk_failed") {
@@ -302,13 +329,21 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
     armFinalizeWatchdog();
     // The finalize revision continues the pipeline's monotonic revision space, so a
     // snapshot revision can never be mistaken for the final transcript revision.
-    const revision = (s.pipeline ? s.pipeline.snapshot().revision : 0) + 1;
-    // Final reconciliation covers the WHOLE supported transcript (covered prefix +
-    // confirmed text) — never just the current window.
-    const originalText = s.pipeline ? s.pipeline.fullText() : s.finals;
-    // The unstable hypothesis travels SEPARATELY: if the engine never produced a stable
-    // result, the recording is preserved as UNCONFIRMED instead of "No speech detected".
-    const provisionalText = s.pipeline ? s.pipeline.provisionalText() : s.interimText;
+    const locked = s.locked;
+    const revision =
+      (locked ? locked.revision : s.pipeline ? s.pipeline.snapshot().revision : 0) + 1;
+    // The complete supported transcript: covered prefix + confirmed text (the unstable
+    // hypothesis travels separately as provisionalText).
+    const originalText = locked
+      ? locked.originalText
+      : s.pipeline
+      ? s.pipeline.fullText()
+      : s.finals;
+    const provisionalText = locked
+      ? locked.provisionalText
+      : s.pipeline
+      ? s.pipeline.provisionalText()
+      : s.interimText;
     mark("finalize_sent");
     // Begin bounded authoritative recovery IMMEDIATELY: the finalize request may be
     // slow or its response lost, so polling runs ALONGSIDE it (never overlapping).
@@ -324,16 +359,39 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
     pollStatus();
   }, [pollStatus, armFinalizeWatchdog, mark, settlePipeline]);
 
-  const stop = useCallback(() => {
+  // ============================ SEND & FINALIZATION TRIGGER ============================
+  // ONE handoff path, shared by the Send button, the mic's Stop state, the session cap, the
+  // visibility watchdog and the engine's own end:
+  //   1. capture is stopped IMMEDIATELY - recognition.stop(), never abort(), because stop()
+  //      is what makes the engine hand over the phrase still being spoken;
+  //   2. pending speech chunks are DRAINED: the engine's last final results are still
+  //      accumulated (pipeline.beginDrain()) even though no new translation work is started;
+  //   3. the complete source transcript is LOCKED IN (pipeline.lock()) - a frozen snapshot
+  //      that no later recognition result may mutate;
+  //   4. the locked transcript is handed to the translation/submission API
+  //      (POST /messages/live/:sessionId/finalize), which translates it and persists Final.
+  const send = useCallback(() => {
+    // Idempotent: a double press (or Enter immediately after a click) never double-sends.
+    if (s.terminal || s.finalizeSent || s.sending) return false;
+    // Send pressed while the session is STILL BEING CREATED (s.session is assigned before the
+    // creation request resolves): remember the intent and let start() complete the handoff as
+    // soon as the session exists. Finalizing now would race an uncreated session and leave a
+    // recording running on top of an already-finished one.
+    if (s.starting) {
+      s.stopRequested = true;
+      return false;
+    }
+    if (!s.session) return false;
+    s.sending = true;
     s.active = false;
-    // No preview may be issued (or drained) after Stop. The interim text is KEPT so
-    // an interim-only recording can still be preserved as provisional/unconfirmed.
-    // Recognition work is stopped BEFORE draining: nothing new may be scheduled, while
-    // results already delivered are kept (they are on the server already).
-    if (s.pipeline) s.pipeline.stop();
+    // 1) FREEZE GROWTH IMMEDIATELY: no new cumulative/rollover translation work may start
+    // (the finalize request supersedes it), while drained results are still accepted.
+    if (s.pipeline) s.pipeline.beginDrain();
     clearTimers();
+    // The hypothesis is already on the server as provisionalText/preview, so the composer's
+    // interim area is cleared; an interim-only recording stays preserved as provisional.
     setInterim("");
-    setState(VOICE_STAGE.STOPPING); // the moment Stop begins
+    setState(VOICE_STAGE.STOPPING); // the moment Send/Stop begins
     mark("stop_requested");
     const rec = s.recog;
     s.recog = null;
@@ -344,14 +402,11 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
         if (s.stopping) {
           s.stopping = false;
           mark("onend_watchdog", "timeout");
-          // The engine never reported end: capture the tail ourselves so the last
-          // sentence is still translated, then finalize.
-          if (s.pipeline) s.pipeline.stop();
-          void finalize();
+          void finalize(); // 3) lock + 4) hand off
         }
       }, ONEND_WATCHDOG_MS);
       try {
-        rec.stop(); // drains final results -> onend -> finalize
+        rec.stop(); // 2) drains remaining speech -> onend -> 3) lock -> 4) hand off
       } catch {
         if (s.stopWatchdog) clearTimeout(s.stopWatchdog);
         s.stopWatchdog = null;
@@ -359,9 +414,15 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
         void finalize();
       }
     } else {
+      // Nothing to drain (no live recognizer): lock + hand off what is already recognized.
       void finalize();
     }
+    return true;
   }, [finalize, mark]);
+
+  // Stop IS Send: one path, one guarantee - the mic button's Stop state must not diverge
+  // from the Send button (both stop capture, drain, lock and hand off).
+  const stop = send;
 
   const interrupt = useCallback(() => {
     s.active = false;
@@ -418,6 +479,9 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
     s.done = false;
     s.terminal = false;
     s.finalizeSent = false;
+    s.sending = false;
+    s.stopRequested = false;
+    s.locked = null;
     setCanRecheck(false);
     setState(VOICE_STAGE.STARTING);
     mark("starting");
@@ -450,11 +514,26 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
     // Bind the ONE event-driven pipeline to THIS recording (immutable session/generation).
     beginPipeline({ sessionId: sid, gen });
 
-    // ONE recognizer INSTANCE at a time. A natural engine end inside an explicitly active
-    // recording may RESUME recognition (bounded + visible); results are keyed by the
-    // recognizer instance, so a resumed engine can never duplicate words.
-    let instance = 0;
-    let restarts = 0;
+    // Send was pressed while the session was still being created: honour it NOW instead of
+    // silently swallowing the press. Nothing was spoken yet, so the server resolves this to
+    // its explicit no-speech outcome (cancelled) rather than a fake "Listening" bubble.
+    if (s.stopRequested) {
+      s.stopRequested = false;
+      s.starting = false;
+      s.active = false;
+      setState(VOICE_STAGE.STOPPING);
+      mark("send_before_session", "deferred");
+      void finalize(); // lock (empty) + hand off -> server: no speech
+      return;
+    }
+
+    // ---- Browser SpeechRecognition runtime (restored P2P voice) ---------------------
+    // Mic click → SpeechRecognition/webkitSpeechRecognition → live interim transcript →
+    // immediate cumulative submission (interim INCLUDED) → progressive translation → the
+    // receiver's ONE evolving bubble. Nothing waits for isFinal, punctuation, silence or
+    // Stop, and there is no fixed submission interval or trailing debounce.
+    let instance = 0; // recognizer instance id: results are keyed by (gen, instance, index)
+    let restarts = 0; // BOUNDED, explicit continuation attempts
 
     const spawn = () => {
       instance += 1;
@@ -462,12 +541,13 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
       const recog = new Ctor();
       recog.lang = speechLocale;
       recog.continuous = true;
+      // Interim results are REQUIRED: they are what drives live translation while speaking.
       recog.interimResults = true;
+      recog.maxAlternatives = 1;
       recog.onresult = (event) => {
         if (!isCurrentSession(gen, s.gen)) return; // stale callback guard
-        // EVENT-DRIVEN: EVERY result in this event is handed to the pipeline, which
-        // submits a CHANGED cumulative transcript immediately, including isFinal:false.
-        // No interval, no debounce, no sentence gate, no Stop requirement.
+        // EVENT-DRIVEN: every result in this event goes to the pipeline, which submits a
+        // CHANGED cumulative transcript immediately — including isFinal:false.
         const finals = [];
         let hypothesis = "";
         for (let i = event.resultIndex; i < event.results.length; i += 1) {
@@ -482,12 +562,13 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
       recog.onerror = (event) => {
         if (!isCurrentSession(gen, s.gen)) return;
         const info = classifySpeechError(event.error);
+        s.recogErrorCode = info.code;
         setError(info.message);
         setErrorCode(info.code);
         mark("error", info.code);
         if (info.terminal) {
-          // Permission denial / unsupported / audio-capture: TERMINAL. Never restart and
-          // never keep submitting work.
+          // Permission denied / unsupported / audio-capture: TERMINAL. Never restart, never
+          // keep submitting, and release the recognizer.
           s.active = false;
           s.starting = false;
           if (s.pipeline) s.pipeline.stop();
@@ -509,14 +590,15 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
             clearTimeout(s.stopWatchdog);
             s.stopWatchdog = null;
           }
-          if (s.pipeline) s.pipeline.stop();
+          // The engine has handed over its last results (they were accumulated during the
+          // drain, not discarded). finalize() locks the transcript and hands it off.
           void finalize();
           return;
         }
         if (s.active && !s.terminal) {
-          // The engine ended on its own while the recording is STILL explicitly active: a
-          // short pause must not be treated as a user Stop. Resume recognition â€” BOUNDED
-          // (restart cap), VISIBLE (diagnostics) and controlled by this session.
+          // The engine ended on its own. Continuous recognition is NOT guaranteed to stay
+          // open, so continuation is EXPLICIT, BOUNDED (cap) and VISIBLE (diagnostics) and
+          // belongs to this session only — never to Stop/revocation/backgrounding.
           if (restarts < MAX_ENGINE_RESTARTS && !document.hidden) {
             restarts += 1;
             mark("engine_restart", String(restarts));
@@ -524,15 +606,15 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
             s.restartTimer = setTimeout(() => {
               s.restartTimer = null;
               if (!s.active || s.terminal || s.stopping || !isCurrentSession(gen, s.gen)) return;
-              // Carry the unconfirmed hypothesis across the instance boundary so the
-              // words already spoken cannot be lost when recognition resumes.
+              // Carry the unconfirmed hypothesis across the instance boundary so speech
+              // already recognized is not lost (it stays provisional, never confirmed).
               if (s.pipeline) s.pipeline.carryHypothesis();
               spawn();
             }, ENGINE_RESTART_DELAY_MS);
             return;
           }
-          // Continuation unavailable/exhausted: preserve recognized content and complete
-          // the session instead of losing it.
+          // Continuation unavailable/exhausted: preserve what was recognized, keep the
+          // provisional provenance, and complete the session (the user can start again).
           s.active = false;
           const hadAccepted =
             Boolean(s.finals.trim()) || Boolean(s.pipeline && s.pipeline.snapshot().interim);
@@ -555,7 +637,7 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
         s.recog = null;
         if (s.pipeline) s.pipeline.stop();
         setState(VOICE_STAGE.FAILED);
-        setError("Could not start the microphone.");
+        setError("Could not start the microphone. Check your browser's microphone permission.");
         mark("start_throw", "start_failed");
         void apiFetch(`/messages/live/${encodeURIComponent(s.session)}/interrupt`, { method: "POST" }).catch(() => {});
       }
@@ -568,7 +650,7 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
   }, [supported, receiverId, speechLocale, finalize, stop, mark, beginPipeline]);
 
 
-  // Capability detection AFTER mount (post-hydration) â€” no hydration mismatch.
+  // Capability detection AFTER mount (post-hydration) — no hydration mismatch.
   useEffect(() => {
     setSupported(Boolean(detectSpeechRecognition()));
     pushDiag();
@@ -694,6 +776,9 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
     s.terminal = false;
     s.finalizeSent = false;
     s.done = false;
+    s.sending = false;
+    s.stopRequested = false;
+    s.locked = null;
     setSessionId("");
     setInterim("");
     setTranscript("");
@@ -715,6 +800,10 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
     canRecheck,
     diagnostics,
     start,
+    // Send & finalization trigger: stop capture -> drain pending speech -> lock the complete
+    // source transcript -> hand it to the translation/submission API. `stop` is the SAME
+    // function (the mic's Stop state and the Send button can never diverge).
+    send,
     stop,
     interrupt,
     recheck,
