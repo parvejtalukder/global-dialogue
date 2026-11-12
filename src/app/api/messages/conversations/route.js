@@ -1,6 +1,7 @@
 import { verifyFirebaseToken } from "@/lib/server/auth";
 import { getDB } from "@/lib/server/db";
 import { ApiError, handleApiError, json } from "@/lib/server/http";
+import { DELETED_MESSAGE_PLACEHOLDER } from "@/lib/shared/messages";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -37,30 +38,42 @@ export async function GET(request) {
                 "$senderId",
               ],
             },
+            // A SOFT-DELETED message holds no content at all (the server $unset every
+            // content field), so the sidebar must show the placeholder instead of
+            // falling through to an empty/"Start a conversation" preview.
+            lastMessageIsDeleted: {
+              $eq: [{ $ifNull: ["$isDeleted", false] }, true],
+            },
             // Voice-originated messages (`kind: "live"`, `inputType: "voice"`) carry their
             // text in transcript/translation, NOT in textMessage. Without these fallbacks a
             // voice message produced an EMPTY conversation preview (the sidebar showed
             // "Start a conversation" for a conversation that had just received one).
             lastMessage: {
               $cond: [
-                { $eq: ["$senderId", currentUser._id] },
+                { $eq: [{ $ifNull: ["$isDeleted", false] }, true] },
+                DELETED_MESSAGE_PLACEHOLDER,
                 {
-                  // The sender reads back their own words (the original transcript).
-                  $ifNull: ["$textMessage.originalText", "$transcript.originalText"],
-                },
-                {
-                  // The receiver sees the translation of the receiver's language, or - while
-                  // the translation is still pending - the source transcript, exactly like a
-                  // typed message whose translation has not landed yet.
-                  $ifNull: [
-                    "$textMessage.translatedText",
+                  $cond: [
+                    { $eq: ["$senderId", currentUser._id] },
                     {
+                      // The sender reads back their own words (the original transcript).
+                      $ifNull: ["$textMessage.originalText", "$transcript.originalText"],
+                    },
+                    {
+                      // The receiver sees the translation of the receiver's language, or - while
+                      // the translation is still pending - the source transcript, exactly like a
+                      // typed message whose translation has not landed yet.
                       $ifNull: [
-                        "$textMessage.originalText",
+                        "$textMessage.translatedText",
                         {
                           $ifNull: [
-                            "$translation.translatedText",
-                            "$transcript.originalText",
+                            "$textMessage.originalText",
+                            {
+                              $ifNull: [
+                                "$translation.translatedText",
+                                "$transcript.originalText",
+                              ],
+                            },
                           ],
                         },
                       ],
@@ -92,6 +105,7 @@ export async function GET(request) {
                 ],
               },
             },
+            lastMessageIsDeleted: { $first: "$lastMessageIsDeleted" },
             // Voice-originated: the record is a live voice session (`kind: "live"`), which is
             // what the client uses to label the preview with the microphone indicator.
             lastMessageIsVoice: {
@@ -125,7 +139,12 @@ export async function GET(request) {
               ],
             },
             lastMessageIsImage: 1,
-            lastMessageIsVoice: 1,
+            // A deleted preview is neither an image nor a voice note: the sidebar must not
+            // decorate the placeholder with the "[Image]"/microphone indicators.
+            lastMessageIsVoice: {
+              $cond: ["$lastMessageIsDeleted", false, "$lastMessageIsVoice"],
+            },
+            lastMessageIsDeleted: 1,
             lastMessageSenderId: 1,
           },
         },

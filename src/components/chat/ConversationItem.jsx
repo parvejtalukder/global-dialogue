@@ -1,7 +1,7 @@
 "use client";
 
 import { formatTime, getInitials, getPreview } from "@/utils/chatHelpers";
-import { Mic } from "lucide-react";
+import { Ban, Mic } from "lucide-react";
 import { useState } from "react";
 
 const ConversationItem = ({ person, isSelected, activeTab, onSelect }) => {
@@ -44,9 +44,16 @@ const ConversationItem = ({ person, isSelected, activeTab, onSelect }) => {
             person.bio || person.email || "Start chatting"
           ) : (
             <>
-              {/* Voice-originated previews carry the same microphone indicator as the bubble. */}
-              {person.lastMessageIsVoice && <Mic className="h-3 w-3 shrink-0 text-slate-400" aria-hidden="true" />}
-              <span className="truncate">{getPreview(person)}</span>
+              {/* A deleted last message drops every decoration: no microphone, only the
+                  placeholder (the same icon + wording as the bubble). */}
+              {person.lastMessageIsDeleted ? (
+                <Ban className="h-3 w-3 shrink-0 text-slate-400" aria-hidden="true" />
+              ) : (
+                person.lastMessageIsVoice && <Mic className="h-3 w-3 shrink-0 text-slate-400" aria-hidden="true" />
+              )}
+              <span className={`truncate ${person.lastMessageIsDeleted ? "italic" : ""}`}>
+                {getPreview(person)}
+              </span>
             </>
           )}
         </p>

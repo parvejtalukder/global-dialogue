@@ -132,6 +132,9 @@ export const mergeOne = (cur, incoming) => {
 export const applyLiveMessage = (messages, incoming) => {
   const idx = messages.findIndex((m) => String(m._id) === String(incoming._id));
   if (idx === -1) return [...messages, incoming];
+  // A SOFT-DELETED bubble is terminal: a late, queued or replayed live update must
+  // never repopulate text that a deletion cleared.
+  if (messages[idx]?.isDeleted === true) return messages;
   const copy = messages.slice();
   copy[idx] = mergeOne(messages[idx], incoming);
   return copy;
@@ -145,6 +148,8 @@ export const applyLiveDelta = (messages, delta) => {
   if (idx === -1) return messages;
   const copy = messages.slice();
   const current = copy[idx];
+  // Same terminal rule as applyLiveMessage (deleted bubbles accept no more text).
+  if (current?.isDeleted === true) return messages;
   copy[idx] = { ...current, liveDelta: mergeTranslationDelta(current.liveDelta, delta) };
   return copy;
 };

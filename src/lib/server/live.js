@@ -44,6 +44,14 @@ const claimId = () =>
   `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 const MAX_TRANSLATION_ATTEMPTS = 5;
 
+// A SOFT-DELETED message is terminal for the live pipeline: every mutation below
+// refuses it, so a late/queued translation, a segment commit, a cancellation or a
+// transcript correction can never repopulate the text a deletion cleared. Purely
+// additive - documents without the flag (everything predating a delete) match
+// exactly as they did before. The `startSession` upsert is deliberately exempt: it
+// only uses `$setOnInsert` and must still create the row for a new session.
+const NOT_DELETED = { isDeleted: { $ne: true } };
+
 export const publicLiveMessage = (doc) => ({
   _id: String(doc._id),
   sessionId: doc.sessionId,
@@ -240,6 +248,7 @@ export const createLiveService = ({
         senderId,
         liveState: LIVE_STATE.LIVE,
         transcriptRevision: { $lt: revision },
+        ...NOT_DELETED,
       },
       { $set: set },
       { returnDocument: "after" }
@@ -268,6 +277,9 @@ export const createLiveService = ({
     // Classify without writing (the atomic guard above is the source of truth).
     const doc = await col.findOne({ sessionId });
     if (!doc) return { outcome: "not_found" };
+    // A deleted message is GONE as far as this pipeline is concerned: reporting it
+    // as such keeps the caller from classifying it as a stale/conflicting session.
+    if (doc.isDeleted === true) return { outcome: "not_found" };
     if (String(doc.senderId) !== String(senderId)) return { outcome: "forbidden" };
     if (doc.liveState !== LIVE_STATE.LIVE) {
       return { outcome: "not_live", state: doc.liveState, doc };
@@ -308,6 +320,7 @@ export const createLiveService = ({
         sessionId,
         senderId,
         liveState: LIVE_STATE.LIVE,
+        ...NOT_DELETED,
         // ATOMIC obsolescence guard: only a STRICTLY NEWER hypothesis may replace the
         // stored one, so an out-of-order/obsolete result can never regress the preview.
         $or: [
@@ -364,6 +377,7 @@ export const createLiveService = ({
         liveState: LIVE_STATE.LIVE,
         [`segments.${index}.revision`]: revision,
         [`segments.${index}.status`]: "pending",
+        ...NOT_DELETED,
       },
       {
         $set: {
@@ -397,6 +411,7 @@ export const createLiveService = ({
         senderId,
         liveState: LIVE_STATE.LIVE,
         [`segments.${i}.revision`]: { $ne: revision },
+        ...NOT_DELETED,
       },
       {
         $set: {
@@ -492,7 +507,12 @@ export const createLiveService = ({
       if (done) set["preview.translatedText"] = translatedText;
       else set["preview.errorCode"] = errorCode || "unknown";
       const previewed = await col.findOneAndUpdate(
-        { sessionId, liveState: LIVE_STATE.LIVE, "preview.provisionalRevision": revision },
+        {
+          sessionId,
+          liveState: LIVE_STATE.LIVE,
+          "preview.provisionalRevision": revision,
+          ...NOT_DELETED,
+        },
         { $set: set, $inc: { serverVersion: 1 } },
         { returnDocument: "after" }
       );
@@ -518,7 +538,13 @@ export const createLiveService = ({
       }
       // Only the attempt that still holds the claim AND ownership may finalize.
       updated = await col.findOneAndUpdate(
-        { sessionId, liveState: LIVE_STATE.FINALIZING, "translation.claim": claim, ...ownerFilter },
+        {
+          sessionId,
+          liveState: LIVE_STATE.FINALIZING,
+          "translation.claim": claim,
+          ...NOT_DELETED,
+          ...ownerFilter,
+        },
         { $set: set, $inc: { serverVersion: 1 } },
         { returnDocument: "after" }
       );
@@ -542,7 +568,13 @@ export const createLiveService = ({
       // Live: only while still live, strictly newer than the stored revision,
       // and (when fencing is on) still owned by this execution.
       updated = await col.findOneAndUpdate(
-        { sessionId, liveState: LIVE_STATE.LIVE, "translation.revision": { $lt: revision }, ...ownerFilter },
+        {
+          sessionId,
+          liveState: LIVE_STATE.LIVE,
+          "translation.revision": { $lt: revision },
+          ...NOT_DELETED,
+          ...ownerFilter,
+        },
         { $set: set, $inc: { serverVersion: 1 } },
         { returnDocument: "after" }
       );
@@ -598,6 +630,8 @@ export const createLiveService = ({
         sessionId,
         senderId,
         liveState: { $in: [LIVE_STATE.LIVE, LIVE_STATE.FINALIZING] },
+        // A deleted message is never cancelled/finalized again (see NOT_DELETED).
+        ...NOT_DELETED,
       };
       // Persist an explicitly supplied hypothesis first, so a lost last snapshot can
       // never turn real speech into "no speech".
@@ -669,6 +703,7 @@ export const createLiveService = ({
         senderId,
         liveState: LIVE_STATE.LIVE,
         transcriptRevision: { $lte: revision },
+        ...NOT_DELETED,
       },
       {
         $set: {
@@ -869,6 +904,8 @@ export const createLiveService = ({
     }
     const doc = await col.findOne({ sessionId });
     if (!doc) return { outcome: "not_found" };
+    // Same rule as the live pipeline: a deleted message cannot be corrected.
+    if (doc.isDeleted === true) return { outcome: "not_found" };
     if (String(doc.senderId) !== String(senderId)) return { outcome: "forbidden" };
     if (doc.liveState === LIVE_STATE.FINAL) return { outcome: "idempotent_final", doc };
     if (doc.liveState === LIVE_STATE.FINALIZING) return { outcome: "in_progress", doc };
@@ -892,6 +929,7 @@ export const createLiveService = ({
         senderId,
         liveState: { $in: [LIVE_STATE.FINAL, LIVE_STATE.FAILED, LIVE_STATE.INTERRUPTED] },
         transcriptRevision: { $lt: revision },
+        ...NOT_DELETED,
       },
       {
         $set: {

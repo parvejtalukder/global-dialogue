@@ -38,6 +38,8 @@ const translateAndPatchMessage = async ({
     const result = await messages.updateOne(
       {
         _id: messageId,
+        // A soft-deleted message is never written to again (see translation-apply.js).
+        isDeleted: { $ne: true },
         "textMessage.translationStatus": "pending",
       },
       {
@@ -73,6 +75,8 @@ const translateAndPatchMessage = async ({
       const result = await messages.updateOne(
         {
           _id: messageId,
+          // Same hard stop as the success path: never resurrect cleared text.
+          isDeleted: { $ne: true },
           "textMessage.translationStatus": "pending",
         },
         {

@@ -12,7 +12,14 @@ export async function applyTextTranslation({
 }) {
   const col = db.collection("messages");
   const set = { updatedAt: now() };
-  const filter = { _id: messageId, "textMessage.translationStatus": "pending" };
+  // `isDeleted` is a HARD STOP: a soft-deleted message must never be repopulated by a
+  // late or queued translation result (a deletion clears the text on purpose). The
+  // guard is additive - documents without the flag behave exactly as before.
+  const filter = {
+    _id: messageId,
+    isDeleted: { $ne: true },
+    "textMessage.translationStatus": "pending",
+  };
 
   if (status === "done") {
     set["textMessage.translatedText"] = translatedText;

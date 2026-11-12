@@ -3,6 +3,7 @@
 import { useEffect } from "react";
 import ChatSidebar from "@/components/chat/ChatSidebar";
 import ChatWindow from "@/components/chat/ChatWindow";
+import DeleteMessageDialog from "@/components/chat/DeleteMessageDialog";
 import GroupWindow from "@/components/groups/GroupWindow";
 import Loader from "@/components/Loader";
 import SelectLanguage from "@/components/popups/SelectLanguage";
@@ -46,6 +47,12 @@ const Chat = () => {
     handleSend,
     handleSendImage,
 
+    requestDeleteMessage,
+    cancelDeleteMessage,
+    confirmDeleteMessage,
+    pendingDelete,
+    deletingMessageId,
+
     error,
     dismissError,
 
@@ -72,6 +79,16 @@ const Chat = () => {
         onOpenChange={setShowLanguagePopup}
         currentLanguage={dbUser?.language}
         onLanguageSelect={handleLanguageSelect}
+      />
+
+      {/* Confirmation for the destructive action, rendered at page level (like the language
+          popup) so nothing inside the chat list can unmount it mid-flow. It stays open while
+          the DELETE is in flight: `busy` is the in-flight message id. */}
+      <DeleteMessageDialog
+        open={Boolean(pendingDelete)}
+        busy={Boolean(deletingMessageId)}
+        onCancel={cancelDeleteMessage}
+        onConfirm={confirmDeleteMessage}
       />
 
       <main className="h-dvh min-h-[480px] w-full bg-slate-50 md:p-4 lg:p-6">
@@ -154,6 +171,8 @@ const Chat = () => {
               onDraftChange={setDraft}
               onSend={handleSend}
               onSendImage={handleSendImage}
+              onRequestDelete={requestDeleteMessage}
+              deletingMessageId={deletingMessageId}
               onDismissError={dismissError}
               onExploreMembers={handleFindPeople}
               onRequestLanguageSetup={() => setShowLanguagePopup(true)}

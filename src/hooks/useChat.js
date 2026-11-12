@@ -4,7 +4,7 @@ import useAuth from "@/hooks/useAuth";
 import useChatSocket from "@/hooks/useChatSocket";
 import apiFetch from "@/utils/apiFetch";
 import { applyLiveDelta, applyLiveMessage } from "@/lib/client/liveReducer";
-import { uniqueMessages, mergeMessages } from "@/lib/client/messages";
+import { uniqueMessages, mergeMessages, applyMessageDeleted } from "@/lib/client/messages";
 import { getId, getPreview } from "@/utils/chatHelpers";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -28,6 +28,11 @@ const useChat = () => {
     const [mobileChatOpen, setMobileChatOpen] = useState(false);
     const [connectionStatus, setConnectionStatus] = useState("connecting");
     const [recovered, setRecovered] = useState(0);
+    // Soft delete: the id whose DELETE is in flight (one at a time, so the UI can show a
+    // spinner on it) and the message awaiting confirmation (confirmation is a UI concern,
+    // the request itself fires only after the user agrees).
+    const [deletingMessageId, setDeletingMessageId] = useState("");
+    const [pendingDelete, setPendingDelete] = useState(null);
     const bottomRef = useRef(null);
     const requestIdRef = useRef(0);
     const activeChatIdRef = useRef("");
@@ -98,6 +103,12 @@ const useChat = () => {
             if (String(message._id) !== String(_id)) {
               return message;
             }
+
+            // TERMINAL: a deleted message refuses a late translation, so an event that
+            // crossed the delete on the wire cannot refill the cleared bubble.
+            if (message.isDeleted === true) {
+              return message;
+            }
       
             return {
               ...message,
@@ -136,6 +147,11 @@ const useChat = () => {
             (previous) => 
                 previous.map((message) => {
                     if (String(message._id) !== String(_id)) {
+                        return message;
+                    }
+
+                    // TERMINAL: a deleted message has no content left to label.
+                    if (message.isDeleted === true) {
                         return message;
                     }
 
@@ -193,6 +209,20 @@ const useChat = () => {
         setMessages((previous) => applyLiveDelta(previous, delta));
       };
 
+      // SOFT DELETE fan-out. The echo is THIN (identity + flag) and may arrive BEFORE the
+      // DELETE response, so it runs through the same idempotent reducer as the local
+      // optimistic apply - applying it twice is a no-op. It is deliberately NOT scoped to
+      // the open conversation: the reducer only touches ids already on screen, so a
+      // foreign id cannot contaminate anything, while the sidebar preview must be
+      // refreshed for the sender AND the receiver.
+      const handleMessageDeleted = (message) => {
+        if (!message?._id) return;
+        setMessages((previous) => applyMessageDeleted(previous, message));
+        loadConversations().catch((error) => {
+          console.error("Conversation refresh failed:", error);
+        });
+      };
+
       // BOUNDED missed-update recovery: (updatedAt, id) cursor + pagination, so a
       // page boundary cannot lose an update. Participant-only endpoint, capped.
       const handleConnect = async () => {
@@ -238,6 +268,7 @@ const useChat = () => {
       socket.on("messageTranslationFailed", handleMessageTranslationFailed);
       socket.on("liveMessage", handleLiveMessage);
       socket.on("liveTranslationDelta", handleLiveDelta);
+      socket.on("message_deleted", handleMessageDeleted);
       socket.on("connect", handleConnect);
       socket.on("disconnect", handleDisconnect);
       socket.on("connect_error", handleConnectError);
@@ -248,6 +279,7 @@ const useChat = () => {
         socket.off("messageTranslationFailed", handleMessageTranslationFailed);
         socket.off("liveMessage", handleLiveMessage);
         socket.off("liveTranslationDelta", handleLiveDelta);
+        socket.off("message_deleted", handleMessageDeleted);
         socket.off("connect", handleConnect);
         socket.off("disconnect", handleDisconnect);
         socket.off("connect_error", handleConnectError);
@@ -428,6 +460,77 @@ const useChat = () => {
         [selectedUser, loadConversations]
     );
 
+    // ---- SOFT DELETE -----------------------------------------------------------
+    // Each step has exactly one job: `requestDeleteMessage` only opens the confirmation
+    // (opening a dialog must never touch the network), `deleteMessage` performs the
+    // delete, and `confirmDeleteMessage` wires the two together for the dialog.
+    //
+    // The apply is NOT optimistic, on purpose: the reducer DESTROYS the content slots
+    // (mirroring the server), so there is nothing to roll back with if the request
+    // fails. The bubble shows a spinner while the request is in flight instead, and the
+    // `message_deleted` echo usually lands first anyway (the server fans out before it
+    // responds), which is why the local apply is idempotent.
+    const requestDeleteMessage = useCallback((message) => {
+        const id = String(message?._id ?? "");
+        // Guard for a stale click: a deleted message has no second delete to confirm.
+        if (!id || message?.isDeleted === true) return;
+        setError("");
+        setPendingDelete(message);
+    }, []);
+
+    const cancelDeleteMessage = useCallback(() => {
+        setPendingDelete(null);
+    }, []);
+
+    const deleteMessage = useCallback(
+        async (message) => {
+        const id = String(message?._id ?? "");
+        if (!id) return;
+
+        setDeletingMessageId(id);
+        setError("");
+
+        try {
+            const data = await apiFetch(`/messages/${encodeURIComponent(id)}`, {
+                method: "DELETE",
+            });
+
+            // The response is the PUBLIC deleted shape (identity + flag, never content),
+            // so it feeds the same reducer the socket echo uses.
+            setMessages((previous) =>
+                applyMessageDeleted(
+                    previous,
+                    data?.data ?? { _id: id, isDeleted: true }
+                )
+            );
+
+            // The preview in the list cannot be patched from this payload (it carries no
+            // text), so the authoritative list is re-read - the same recovery every other
+            // write path in this hook relies on.
+            void loadConversations().catch((error) => {
+                console.error("Conversation refresh failed:", error);
+            });
+        } catch (err) {
+            setError(err.message || "Could not delete the message.");
+        } finally {
+            setDeletingMessageId("");
+        }
+        },
+        [loadConversations]
+    );
+
+    const confirmDeleteMessage = useCallback(async () => {
+        const message = pendingDelete;
+        if (!message) return;
+
+        // The dialog stays OPEN while the request is in flight (its Delete button shows the
+        // spinner) and closes once the outcome is known: success or failure, the user is
+        // returned to the conversation - a failure surfaces in the error banner, not as a
+        // dialog that silently refuses to close.
+        await deleteMessage(message);
+        setPendingDelete(null);
+    }, [pendingDelete, deleteMessage]);
+
     const currentUserId = String(dbUser?._id ?? "");
 
     const visiblePeople = useMemo(() => {
@@ -503,6 +606,12 @@ const useChat = () => {
         setDraft,
         handleSend,
         handleSendImage,
+
+        requestDeleteMessage,
+        cancelDeleteMessage,
+        confirmDeleteMessage,
+        pendingDelete,
+        deletingMessageId,
 
         error,
         dismissError,

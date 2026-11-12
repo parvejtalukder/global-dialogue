@@ -1,7 +1,8 @@
 "use client";
 
-import { CheckCheck, LoaderCircle, Mic } from "lucide-react";
+import { Ban, CheckCheck, LoaderCircle, Mic, Trash2 } from "lucide-react";
 import { formatTime } from "@/utils/chatHelpers";
+import { DELETED_MESSAGE_PLACEHOLDER, isDeletedMessage } from "@/lib/shared/messages";
 import MessageImage from "@/components/chat/MessageImage";
 import { resolveImageSources } from "@/lib/client/messages";
 import {
@@ -17,7 +18,14 @@ import {
   previewText,
 } from "@/lib/client/liveReducer";
 
-const MessageBubble = ({ message, currentUserId }) => {
+const MessageBubble = ({
+  message,
+  currentUserId,
+  // Sender-only affordance: the bubble never decides WHO may delete, it only offers the
+  // control when the parent provided a handler. `deleting` marks the in-flight request.
+  onRequestDelete = null,
+  deleting = false,
+}) => {
   const senderId = String(
     message.senderId?._id ?? message.senderId ?? ""
   );
@@ -25,6 +33,40 @@ const MessageBubble = ({ message, currentUserId }) => {
   const isMine =
     Boolean(currentUserId) &&
     senderId === currentUserId;
+
+    // One source for the bubble chrome and its meta colour, so the deleted placeholder
+    // and the normal bubble can never drift apart.
+    const bubbleTone = isMine
+      ? "rounded-br-md bg-amber-500 text-white"
+      : "rounded-bl-md border border-slate-200 bg-white text-slate-800";
+    const metaTone = isMine ? "text-blue-100" : "text-slate-400";
+
+    // A soft-deleted message is TERMINAL. This early return is deliberate: no live,
+    // translation or image path below may run for it, so a stale/echoed payload cannot
+    // put content back into a bubble whose content the server already cleared. Only the
+    // side (mine/theirs) and the timestamp survive.
+    if (isDeletedMessage(message)) {
+      return (
+        <div className={`flex ${isMine ? "justify-end" : "justify-start"}`}>
+          <div
+            className={`max-w-[88%] rounded-2xl px-4 py-3 shadow-sm sm:max-w-[75%] ${bubbleTone}`}
+          >
+            <div className="flex items-center gap-2">
+              <Ban className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <p className="text-sm italic opacity-80">
+                {DELETED_MESSAGE_PLACEHOLDER}
+              </p>
+            </div>
+
+            <div
+              className={`mt-1.5 flex items-center justify-end text-[10px] ${metaTone}`}
+            >
+              <span>{formatTime(message.createdAt)}</span>
+            </div>
+          </div>
+        </div>
+      );
+    }
 
     const translationStatus = 
       message.textMessage?.translationStatus;
@@ -100,11 +142,7 @@ const MessageBubble = ({ message, currentUserId }) => {
         isMine ? "justify-end" : "justify-start"
       }`}>
       <div
-        className={`max-w-[88%] rounded-2xl px-4 py-3 shadow-sm sm:max-w-[75%]   ${
-          isMine
-            ? "rounded-br-md bg-amber-500 text-white"
-            : "rounded-bl-md border border-slate-200 bg-white text-slate-800"
-        }`}>
+        className={`max-w-[88%] rounded-2xl px-4 py-3 shadow-sm sm:max-w-[75%] ${bubbleTone}`}>
         {hasImage && <MessageImage message={message} />}
   
         {(text || placeholder) && (
@@ -184,10 +222,28 @@ const MessageBubble = ({ message, currentUserId }) => {
         )}
 
         <div
-          className={`mt-1.5 flex items-center justify-end gap-1 text-[10px] ${
-            isMine ? "text-blue-100" : "text-slate-400"
-          }`}
+          className={`mt-1.5 flex items-center justify-end gap-1 text-[10px] ${metaTone}`}
         >
+          {/* Sender-only, and it disappears together with the content: a deleted message
+              offers no control, and a receiver never gets one. Touch devices have no
+              hover, so the affordance stays visible (subdued) instead of hover-revealed. */}
+          {isMine && onRequestDelete && (
+            <button
+              type="button"
+              onClick={() => onRequestDelete(message)}
+              disabled={deleting}
+              aria-label="Delete message"
+              title="Delete message"
+              className="rounded p-0.5 opacity-70 transition hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              {deleting ? (
+                <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Trash2 className="h-3.5 w-3.5" />
+              )}
+            </button>
+          )}
+
           <span>{formatTime(message.createdAt)}</span>
   
           {isMine && (

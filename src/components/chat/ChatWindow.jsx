@@ -20,6 +20,8 @@ const ChatWindow = ({
   onDraftChange,
   onSend,
   onSendImage,
+  onRequestDelete,
+  deletingMessageId,
   onDismissError,
   onExploreMembers,
   onRequestLanguageSetup,
@@ -49,6 +51,8 @@ const ChatWindow = ({
             currentUserId={currentUserId}
             personName={selectedUser.displayName || "this member"}
             bottomRef={bottomRef}
+            onRequestDelete={onRequestDelete}
+            deletingMessageId={deletingMessageId}
           />
 
           {error && (
