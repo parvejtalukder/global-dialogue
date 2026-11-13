@@ -89,6 +89,30 @@ Configuration lives in `.env` (see the file for the full list). Notable keys:
 - `NEXT_PUBLIC_FB_*` — Firebase client config
 - `NEXT_PUBLIC_SERVER_URL=/api` (same-origin API), `NEXT_PUBLIC_SOCKET_URL=` (same-origin socket)
 
+### Build-time configuration (CI)
+
+`next build` prerenders pages, and the root layout imports the Firebase client config, so the
+`NEXT_PUBLIC_*` values are INLINED into the bundle at build time. `src/config/config.firebase.js`
+therefore initializes the SDK only when a usable configuration is present:
+
+- a build with NO variables still succeeds: the missing key NAMES are reported in the browser
+  console and in the sign-in error message, while the rest of the app renders, so CI can
+  never be blocked by a missing secret (this is what run #20261113.1 used to fail on:
+  `auth/invalid-api-key`);
+
+- a DEPLOYABLE build needs the public browser values: `NEXT_PUBLIC_FB_*`,
+  `NEXT_PUBLIC_SERVER_URL`, `NEXT_PUBLIC_SOCKET_URL`, `NEXT_PUBLIC_REALTIME_TRANSPORT`,
+  `NEXT_PUBLIC_REALTIME_PATH`. They ship inside the JS bundle by design, so they are NOT
+  secrets;
+- server-only secrets (`MONGODB_URI`, `FIREBASE_SERVICE_ACCOUNT_JSON`,
+  `AZURE_TRANSLATOR_KEY_*`, `CLOUDINARY_*`) belong in the App Service application settings
+  (runtime), never in the bundle.
+
+`azure-pipelines.yml` is the Azure DevOps definition (`npm ci` + `npm run build` on Node
+26.x). Define the public values as pipeline variables or in a Library variable group; the
+build step forwards them explicitly, and an unfilled variable is reported instead of being
+silently inlined.
+
 ## Frontend structure
 
 - `src/app` — routes: `/`, `/login`, `/register`, `/chat`, `/m/profile`

@@ -1,21 +1,83 @@
+# Azure Pipelines definition for the Global Dialogue web app (KKI Smart Connects).
+#
+# WHY THIS FILE EXISTS
+# `next build` PRERENDERS pages, and the root layout imports the Firebase CLIENT config, so
+# the build INLINES whichever NEXT_PUBLIC_* values exist on the build machine. A build with
+# none defined used to die with `auth/invalid-api-key` from `firebase/auth` (run
+# #20261113.1), because CI correctly has no `.env` (GitHub Actions pulls the repository
+# without it - .gitignore keeps it out). The client config now degrades gracefully, so a
+# missing variable can never fail the build again; this pipeline supplies the values so the
+# DEPLOYED bundle actually has working sign-in.
+#
+# ONE-TIME SETUP (Azure DevOps > Pipelines > Library)
+# Create a variable group (e.g. `global-dialogue-web`), attach it to this pipeline, and add
+# the PUBLIC browser values:
+#
+#   NEXT_PUBLIC_FB_apiKey             NEXT_PUBLIC_SERVER_URL         (e.g. https://<app>.azurewebsites.net/api)
+#   NEXT_PUBLIC_FB_authDomain         NEXT_PUBLIC_SOCKET_URL         (same origin when the custom server serves the socket)
+#   NEXT_PUBLIC_FB_projectId          NEXT_PUBLIC_REALTIME_TRANSPORT (socketio | ws - see .env.example)
+#   NEXT_PUBLIC_FB_storageBucket      NEXT_PUBLIC_REALTIME_PATH      (default /api/realtime)
+#   NEXT_PUBLIC_FB_messagingSenderId
+#   NEXT_PUBLIC_FB_appId
+#
+# These ship inside the JS bundle by design, so they are NOT secrets (marking them secret is
+# fine too: the `env:` block below forwards them explicitly either way).
+# Server-only secrets (MONGODB_URI, FIREBASE_SERVICE_ACCOUNT_JSON, AZURE_TRANSLATOR_KEY_*,
+# CLOUDINARY_*) must be App Service application settings at RUNTIME - never baked into a build.
+
 trigger:
-  branches:
-    include:
-    - main
-stages:
-- stage: __default
-  jobs:
-  - job: Job
-    pool:
-      vmImage: ubuntu-latest
-    steps:
-    - task: NodeTool@0
-      inputs:
-        versionSpec: '20.x'
-      displayName: 'Install Node.js'
-    - task: CmdLine@2
-      displayName: 'npm install and build'
-      inputs:
-        script: |
-          npm install
-          npm run build
+  - main
+
+pr: none
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  - task: NodeTool@0
+    displayName: Use Node.js 26.x
+    inputs:
+      versionSpec: '26.x'
+
+  - script: npm ci
+    displayName: npm ci (lockfile-exact, matches the committed package-lock.json)
+
+  # Visibility guardrail. A missing public value must NEVER fail the build (CI has no .env),
+  # but shipping a bundle with sign-in disabled should be a LOUD warning, not a surprise.
+  # An undefined Azure variable expands to the literal "$(NAME)", so that also counts as
+  # missing - otherwise it would be inlined and look like a valid key.
+  - script: |
+      missing=""
+      for v in NEXT_PUBLIC_FB_apiKey NEXT_PUBLIC_FB_authDomain NEXT_PUBLIC_FB_projectId NEXT_PUBLIC_FB_appId; do
+        val="${!v:-}"
+        if [ -z "$val" ] || [ "$val" = "\$($v)" ]; then missing="$missing $v"; fi
+      done
+      if [ -n "$missing" ]; then
+        echo "##vso[task.logissue type=warning]Public browser configuration missing:$missing"
+        echo "The build continues, but sign-in stays disabled in the shipped bundle."
+      fi
+    displayName: Check public browser configuration
+    env:
+      NEXT_PUBLIC_FB_apiKey: $(NEXT_PUBLIC_FB_apiKey)
+      NEXT_PUBLIC_FB_authDomain: $(NEXT_PUBLIC_FB_authDomain)
+      NEXT_PUBLIC_FB_projectId: $(NEXT_PUBLIC_FB_projectId)
+      NEXT_PUBLIC_FB_appId: $(NEXT_PUBLIC_FB_appId)
+
+  - script: npm run build
+    displayName: npm run build
+
+    # Explicit forwarding so the public config is inlined even when the variables are stored
+    # as SECRET (Azure does not auto-export secret variables to the process environment).
+    # Undefined values arrive as the literal "$(NAME)"; the client config treats that as
+    # missing and reports it instead of building a silently broken bundle.
+    env:
+      NEXT_PUBLIC_FB_apiKey: $(NEXT_PUBLIC_FB_apiKey)
+      NEXT_PUBLIC_FB_authDomain: $(NEXT_PUBLIC_FB_authDomain)
+      NEXT_PUBLIC_FB_projectId: $(NEXT_PUBLIC_FB_projectId)
+      NEXT_PUBLIC_FB_storageBucket: $(NEXT_PUBLIC_FB_storageBucket)
+      NEXT_PUBLIC_FB_messagingSenderId: $(NEXT_PUBLIC_FB_messagingSenderId)
+      NEXT_PUBLIC_FB_appId: $(NEXT_PUBLIC_FB_appId)
+      NEXT_PUBLIC_SERVER_URL: $(NEXT_PUBLIC_SERVER_URL)
+      NEXT_PUBLIC_SOCKET_URL: $(NEXT_PUBLIC_SOCKET_URL)
+      NEXT_PUBLIC_REALTIME_TRANSPORT: $(NEXT_PUBLIC_REALTIME_TRANSPORT)
+      NEXT_PUBLIC_REALTIME_PATH: $(NEXT_PUBLIC_REALTIME_PATH)

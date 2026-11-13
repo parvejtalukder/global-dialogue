@@ -17,7 +17,15 @@ const useChatSocket = () => {
         let disposed = false;
         let activeSocket = null;
 
+        // Unconfigured client (no NEXT_PUBLIC_FB_* at build time): there is no identity to
+        // authenticate a realtime session with, and onIdTokenChanged(null) throws. Stay
+        // inactive instead of crashing the chat surface.
+        if (!auth) {
+            return undefined;
+        }
+
         const unsubscribe = onIdTokenChanged(auth,
+
             async (firebaseUser) => {
 
                 let currGtion = ++gtion;

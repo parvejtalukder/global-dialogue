@@ -3,7 +3,9 @@ import { auth } from "@/config/config.firebase";
 const API_URL = (process.env.NEXT_PUBLIC_SERVER_URL || "http://localhost:5000/api").replace(/\/$/, "");
 
 export default async function apiFetch(path, options = {}) {
-  const firebaseUser = auth.currentUser;
+  // `auth` is null when the build had no Firebase client configuration, so this must not
+  // throw a TypeError before the "log in" guard below can report it.
+  const firebaseUser = auth?.currentUser;
 
   if (!firebaseUser) {
     throw new Error("You must be logged in to make this request.");
