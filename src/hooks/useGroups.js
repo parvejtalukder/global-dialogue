@@ -20,6 +20,8 @@ import {
   classifySpeechError,
   detectSpeechRecognition,
   isCurrentSession,
+  joinWithoutOverlap,
+  trimOverlapPrefix,
   FINALIZE_WATCHDOG_MS,
 } from "@/lib/client/voice/recognition";
 import { recordVoiceEvent, voiceDiagnosticsSnapshot } from "@/lib/client/voice/diagnostics";
@@ -436,7 +438,7 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
     }
     const id = groupIdRef.current;
     const turnId = activeTurnRef.current;
-    const text = (finalsRef.current + interimRef.current).trim();
+    const text = joinWithoutOverlap(finalsRef.current, interimRef.current);
     const sessionId = sessionRef.current;
     setSpeaking(false);
     setSpeakerStatus("finalizing");
@@ -520,15 +522,22 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
         let interim = "";
         for (let i = event.resultIndex; i < event.results.length; i += 1) {
           const result = event.results[i];
+          const chunk = (result[0] && result[0].transcript) || "";
           if (result.isFinal) {
-            const chunk = (result[0] && result[0].transcript) || "";
-            if (chunk.trim()) finalsRef.current += `${chunk} `;
+            // CONTENT-LEVEL guard: mobile engines re-deliver the same final under a new
+            // result index or a new engine instance, so identity-keyed bookkeeping cannot
+            // see it. joinWithoutOverlap drops a pure re-delivery and trims a partially
+            // repeated phrase to its genuinely new words instead of appending it again.
+            finalsRef.current = joinWithoutOverlap(finalsRef.current, chunk);
           } else {
-            interim += (result[0] && result[0].transcript) || "";
+            interim += chunk;
           }
         }
-        interimRef.current = interim;
-        const cumulative = `${finalsRef.current}${interim}`.trim();
+        // The hypothesis REPLACES the previous one and must not re-state confirmed words,
+        // or the snapshot (which becomes the stored turn) would contain them twice.
+        const hypothesis = trimOverlapPrefix(finalsRef.current, interim);
+        interimRef.current = hypothesis;
+        const cumulative = joinWithoutOverlap(finalsRef.current, hypothesis);
         if (cumulative && cumulative !== lastSentRef.current) {
           lastSentRef.current = cumulative;
           void sendSnapshot(cumulative, gen);

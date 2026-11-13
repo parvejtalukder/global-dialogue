@@ -18,6 +18,7 @@
 //   - Final results are identified by (generation, resultIndex): a re-emitted index is
 //     ignored, while a legitimately repeated phrase (a NEW index) is preserved.
 import { MAX_LIVE_TEXT, ROLLOVER_CHARS, composeCoveredWindow, planRollover } from "./pipelinePolicy.js";
+import { isDuplicateFinal, joinWithoutOverlap, normalizeVoiceText, trimOverlapPrefix } from "./recognition.js";
 
 export const MAX_LIVE_ATTEMPTS = 3;
 
@@ -62,6 +63,10 @@ export const createLivePipeline = (deps = {}) => {
   let stopped = true;
   let sends = 0;
   let lastOutcome = "idle";
+  // Count of re-delivered / overlapping results that were DROPPED instead of duplicated.
+  // Mobile engines re-emit finals after an internal restart; this is the observable proof
+  // that the CONTENT-level guard (not the volatile index/instance key) caught them.
+  let replayed = 0;
   // ---- SEND / FINALIZATION HANDOFF ---------------------------------------------------
   // draining: capture has been stopped by the Send trigger, but results the engine DRAINS
   //           on the way out (the last recognized phrase) are still accumulated, so the
@@ -72,7 +77,11 @@ export const createLivePipeline = (deps = {}) => {
   let draining = false;
   let locked = false;
 
-  const provisionalText = () => [carryover, interim].filter(Boolean).join(" ").trim();
+  // PROVISIONAL / HYPOTHESIS TEXT - overlap-aware APPEND. `interim` is already trimmed
+  // against everything accepted so far (see pushEvent) and `carryover` holds the hypothesis
+  // of the PREVIOUS engine instance, so a phrase re-recognized after a mobile restart can
+  // never appear twice.
+  const provisionalText = () => trimOverlapPrefix(confirmed, joinWithoutOverlap(carryover, interim));
   const combined = () => composeCoveredWindow({ confirmed, interim: provisionalText() });
   const isBound = (bSession, bGen) => !stopped && bSession === session && bGen === generation;
 
@@ -96,6 +105,7 @@ export const createLivePipeline = (deps = {}) => {
     stopped = false;
     sends = 0;
     lastOutcome = "idle";
+    replayed = 0;
     draining = false;
     locked = false;
     if (retryTimer) clearTimer(retryTimer);
@@ -213,7 +223,7 @@ export const createLivePipeline = (deps = {}) => {
   const rollover = () => {
     const plan = planRollover({ confirmed, interim, maxChars: rolloverChars });
     if (!plan) return;
-    covered = covered ? `${covered} ${plan.closed}` : plan.closed;
+    covered = joinWithoutOverlap(covered, plan.closed);
     confirmed = plan.rest;
     const work = Promise.resolve(
       onChunk({ index: chunkIndex, text: plan.closed, context: covered.slice(-600) })
@@ -234,20 +244,35 @@ export const createLivePipeline = (deps = {}) => {
     if (gen != null && Number(gen) !== generation) return { changed: false, stale: true };
     let changed = false;
     for (const f of finals) {
-      // Keyed by (session generation, recognizer INSTANCE, result index): a re-emitted
-      // event is skipped, while the SAME index from a restarted recognizer instance
-      // (bounded continuation inside one recording) is a NEW result and is kept.
+      // CHEAP FIRST FILTER - keyed by (generation, recognizer instance, result index):
+      // an exactly re-emitted event is skipped without touching the text at all.
       const key = `${generation}:${instance}:${f.index}`;
-      if (seen.has(key)) continue; // re-emitted event: never duplicate words
+      if (seen.has(key)) continue;
       seen.add(key);
-      const clean = String(f.text || "").replace(/\s+/g, " ").trim();
-      if (clean) {
-        confirmed = confirmed ? `${confirmed} ${clean}` : clean;
-        changed = true;
+      const clean = normalizeVoiceText(f.text);
+      if (!clean) continue; // a blank result carries no content
+      // CONTENT-LEVEL GUARD (the one that actually fixes mobile). Index and instance
+      // numbers change on every restart/re-index while the WORDS stay the same, so
+      // identity-based bookkeeping alone cannot see the duplicate: compare the words
+      // against everything already accepted (covered prefix + confirmed text).
+      const baseline = fullText();
+      if (isDuplicateFinal(baseline, clean)) {
+        replayed += 1; // pure re-delivery: drop it, never append
+        continue;
       }
+      const addition = trimOverlapPrefix(baseline, clean);
+      if (!addition) {
+        replayed += 1; // nothing new survived the overlap trim
+        continue;
+      }
+      confirmed = confirmed ? `${confirmed} ${addition}` : addition;
+      changed = true;
     }
-    // The hypothesis REPLACES the previous hypothesis (a revision, not an append).
-    const nextHypothesis = String(hypothesis || "").replace(/\s+/g, " ").trim();
+    // The hypothesis REPLACES the previous hypothesis (a revision, not an append). It is
+    // trimmed against everything already accepted, so an interim that re-echoes a phrase
+    // the engine has already confirmed collapses to its genuinely new words instead of
+    // showing the confirmed phrase twice (confirmed + provisional).
+    const nextHypothesis = trimOverlapPrefix(fullText(), normalizeVoiceText(hypothesis));
     if (nextHypothesis !== interim) {
       interim = nextHypothesis;
       changed = true;
@@ -311,13 +336,15 @@ export const createLivePipeline = (deps = {}) => {
   // Called by the controller right before resuming recognition: the current hypothesis
   // becomes a carried provisional prefix so continued speech cannot lose it.
   const carryHypothesis = () => {
-    const text = interim.trim();
+    const text = normalizeVoiceText(interim);
     interim = "";
-    if (text) carryover = carryover ? `${carryover} ${text}`.trim() : text;
+    // Overlap-aware: if the resumed engine instance re-recognizes the carried phrase, the
+    // repeated words are TRIMMED instead of concatenated.
+    if (text) carryover = joinWithoutOverlap(carryover, text);
     return carryover;
   };
 
-  const fullText = () => [covered, confirmed].filter(Boolean).join(" ").trim();
+  const fullText = () => joinWithoutOverlap(covered, confirmed);
 
   return {
     begin,
@@ -329,7 +356,7 @@ export const createLivePipeline = (deps = {}) => {
     carryHypothesis,
     provisionalText,
     fullText,
-    combinedText: () => (provisionalText() ? `${fullText()} ${provisionalText()}`.trim() : fullText()),
+    combinedText: () => (provisionalText() ? joinWithoutOverlap(fullText(), provisionalText()) : fullText()),
     // Bounded wait hook for finalization: never indefinite, never silent.
     settled: () => Promise.all([...chunkWork]),
     snapshot: () => ({
@@ -347,6 +374,7 @@ export const createLivePipeline = (deps = {}) => {
       covered,
       chunkIndex,
       sends,
+      replayed,
       stopped,
       draining,
       locked,

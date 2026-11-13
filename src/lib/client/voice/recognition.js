@@ -124,11 +124,73 @@ export const canStart = ({ supported, active, starting } = {}) =>
 // Stale-callback guard: callbacks from a superseded session are ignored.
 export const isCurrentSession = (callbackGen, currentGen) => callbackGen === currentGen;
 
-// Duplicate-final guard: some engines re-emit the same final chunk.
+// ---- TEXT-LEVEL DUPLICATE / OVERLAP HANDLING ----------------------------------------
+// Mobile engines (iOS Safari / Android Chrome) do NOT give the stable, continuous,
+// monotonic result stream desktop Chromium does:
+//   * `continuous = true` is often ignored, so the session ENDS after each utterance and
+//     must be restarted inside one recording;
+//   * `event.resultIndex` is reset/reused and the SAME phrase is re-delivered as a new
+//     final (sometimes under a new index, sometimes after a restart);
+//   * the interim hypothesis routinely re-echoes words that are already confirmed.
+// Index/instance-keyed bookkeeping cannot see that: the digits change while the WORDS stay
+// the same. The helpers below therefore compare CONTENT (word sequences). They are
+// conservative: text is only ever trimmed when an incoming chunk literally repeats words
+// that already sit at the edge of the accumulated text, so a clean (desktop) stream passes
+// through completely unchanged.
+
+export const normalizeVoiceText = (text) => String(text || "").replace(/\s+/g, " ").trim();
+
+export const voiceWords = (text) => {
+  const clean = normalizeVoiceText(text);
+  return clean ? clean.split(" ") : [];
+};
+
+const sameVoiceWord = (a, b) => a.toLowerCase() === b.toLowerCase();
+
+// Longest word overlap between the TAIL of `existing` and the HEAD of `incoming`.
+export const overlapWordCount = (existing, incoming) => {
+  const left = voiceWords(existing);
+  const right = voiceWords(incoming);
+  const max = Math.min(left.length, right.length);
+  for (let k = max; k > 0; k -= 1) {
+    let matches = true;
+    for (let i = 0; i < k; i += 1) {
+      if (!sameVoiceWord(left[left.length - k + i], right[i])) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) return k;
+  }
+  return 0;
+};
+
+// The part of `incoming` that is NOT already the tail of `existing`. Returns "" when
+// `incoming` merely re-states words that are already there.
+export const trimOverlapPrefix = (existing, incoming) => {
+  const incomingText = normalizeVoiceText(incoming);
+  if (!incomingText) return "";
+  const existingText = normalizeVoiceText(existing);
+  if (!existingText) return incomingText;
+  const overlap = overlapWordCount(existingText, incomingText);
+  if (overlap <= 0) return incomingText;
+  return voiceWords(incomingText).slice(overlap).join(" ");
+};
+
+// Append text WITHOUT repeating the tail of what is already accumulated. This replaces the
+// naive concatenation (accumulated + " " + chunk) that repeated words 2-3 times on mobile.
+export const joinWithoutOverlap = (existing, incoming) => {
+  const base = normalizeVoiceText(existing);
+  const addition = trimOverlapPrefix(base, incoming);
+  return [base, addition].filter(Boolean).join(" ");
+};
+
+// Duplicate-final guard (the documented name used by BOTH recognizers): a chunk that only
+// re-states words already at the end of `lastFinal` is a re-delivery, never new speech.
 export const isDuplicateFinal = (lastFinal, chunk) => {
-  const a = String(lastFinal || "").trim();
-  const b = String(chunk || "").trim();
-  return Boolean(b) && a.endsWith(b);
+  const candidate = normalizeVoiceText(chunk);
+  if (!candidate) return false;
+  return trimOverlapPrefix(lastFinal, candidate) === "";
 };
 
 // Visible control stage machine — matches the existing UI vocabulary so views

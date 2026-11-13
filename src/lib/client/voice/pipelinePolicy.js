@@ -3,15 +3,15 @@
 // The live path sends the CUMULATIVE transcript (confirmed + current hypothesis) on
 // every change. Size bounds exist so a very long utterance still keeps updating the
 // receiver WITHOUT the transcript being silently cut at a small limit.
+import { joinWithoutOverlap } from "./recognition.js";
+
 export const MAX_LIVE_TEXT = 4000; // matches the server-side transcript bound
 export const ROLLOVER_CHARS = 3000; // close a covered prefix before the hard bound
 
+// confirmed + interim, OVERLAP-TRIMMED: a mobile engine that re-echoes words it already
+// confirmed must never make those words appear twice in the live text.
 export const composeCoveredWindow = ({ confirmed = "", interim = "" } = {}) =>
-  [String(confirmed || "").trim(), String(interim || "").trim()]
-    .filter(Boolean)
-    .join(" ")
-    .replace(/\s+/g, " ")
-    .trim();
+  joinWithoutOverlap(confirmed, interim);
 
 // Size-triggered rollover — deliberately NOT punctuation/sentence triggered, and the
 // cut is made at a WORD boundary so no word is split. Returns null while the transcript

@@ -28,6 +28,30 @@ const MAX_SESSION_MS = 180000; // 180 s cap
 const MAX_ENGINE_RESTARTS = 6;
 const ENGINE_RESTART_DELAY_MS = 250;
 
+// DETACH + ABORT a browser recognizer. Detaching FIRST guarantees a queued or late callback
+// can never touch this recording again. abort() then releases the microphone even when the
+// engine already fired onend - the mobile case: the session ended while its audio session is
+// still alive, and the old object would otherwise keep streaming results into the SAME
+// pipeline, which is what made every phrase appear two or three times.
+const releaseRecognizer = (rec) => {
+  if (!rec) return;
+  try {
+    rec.onresult = null;
+    rec.onerror = null;
+    rec.onend = null;
+    rec.onstart = null;
+    rec.onaudiostart = null;
+    rec.onspeechend = null;
+  } catch {
+    // A host object may be frozen; the abort below is still attempted.
+  }
+  try {
+    rec.abort?.();
+  } catch {
+    // Already ended or aborted: nothing left to release.
+  }
+};
+
 const newId = () =>
   globalThis.crypto?.randomUUID?.() ||
   `s-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
@@ -59,7 +83,6 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
       recog: null,
       gen: 0, // generation token: invalidates callbacks from prior sessions
       finals: "",
-      lastFinal: "",
       revision: 0,
       inFlight: false,
       queued: false,
@@ -433,11 +456,7 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
     if (s.pipeline) s.pipeline.stop(); // revocation: nothing new may be scheduled
     clearTimers();
     clearPolling();
-    try {
-      s.recog?.abort?.();
-    } catch {
-      // ignore
-    }
+    releaseRecognizer(s.recog);
     s.recog = null;
     if (s.session) {
       void apiFetch(`/messages/live/${encodeURIComponent(s.session)}/interrupt`, { method: "POST" }).catch(() => {});
@@ -470,7 +489,6 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
     setError("");
     setErrorCode("");
     s.finals = "";
-    s.lastFinal = "";
     s.segmentContext = "";
     s.interimText = "";
     setTranscript("");
@@ -536,6 +554,12 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
     let restarts = 0; // BOUNDED, explicit continuation attempts
 
     const spawn = () => {
+      // A new instance SUPERSEDES the previous one. On mobile the engine frequently ends
+      // while its audio session is still alive (audio-focus change, interruption, journal
+      // expiry), so the old object must be detached AND aborted BEFORE the new one starts:
+      // otherwise two engines stream into the SAME pipeline and every phrase is recognized
+      // twice (the "hello hello hello" duplication).
+      releaseRecognizer(s.recog);
       instance += 1;
       const inst = instance;
       const recog = new Ctor();
@@ -545,6 +569,7 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
       recog.interimResults = true;
       recog.maxAlternatives = 1;
       recog.onresult = (event) => {
+        if (inst !== instance) return; // superseded engine: never feed this pipeline
         if (!isCurrentSession(gen, s.gen)) return; // stale callback guard
         // EVENT-DRIVEN: every result in this event goes to the pipeline, which submits a
         // CHANGED cumulative transcript immediately — including isFinal:false.
@@ -560,6 +585,7 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
         if (s.pipeline) s.pipeline.pushEvent({ gen, instance: inst, finals, hypothesis });
       };
       recog.onerror = (event) => {
+        if (inst !== instance) return; // superseded engine: ignore its errors
         if (!isCurrentSession(gen, s.gen)) return;
         const info = classifySpeechError(event.error);
         s.recogErrorCode = info.code;
@@ -573,16 +599,13 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
           s.starting = false;
           if (s.pipeline) s.pipeline.stop();
           clearTimers();
-          try {
-            s.recog?.abort?.();
-          } catch {
-            // ignore
-          }
+          releaseRecognizer(s.recog);
           s.recog = null;
           setState(VOICE_STAGE.FAILED);
         }
       };
       recog.onend = () => {
+        if (inst !== instance) return; // superseded engine: it must not restart anything
         if (!isCurrentSession(gen, s.gen)) return;
         if (s.stopping) {
           s.stopping = false;
@@ -605,6 +628,7 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
             if (s.restartTimer) clearTimeout(s.restartTimer);
             s.restartTimer = setTimeout(() => {
               s.restartTimer = null;
+              if (inst !== instance) return; // superseded engine's timer: never respawn
               if (!s.active || s.terminal || s.stopping || !isCurrentSession(gen, s.gen)) return;
               // Carry the unconfirmed hypothesis across the instance boundary so speech
               // already recognized is not lost (it stays provisional, never confirmed).
@@ -621,6 +645,7 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
           mark("engine_ended", hadAccepted ? "preserved" : "empty");
           if (s.pipeline) s.pipeline.stop();
           clearTimers();
+          releaseRecognizer(s.recog);
           s.recog = null;
           if (!hadAccepted) setError("Recognition ended unexpectedly. Tap the mic to try again.");
           void finalize();
@@ -634,6 +659,7 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
       } catch {
         s.active = false;
         s.starting = false;
+        releaseRecognizer(s.recog); // a partially started engine must be released too
         s.recog = null;
         if (s.pipeline) s.pipeline.stop();
         setState(VOICE_STAGE.FAILED);
@@ -671,11 +697,7 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
         s.starting = false;
         s.gen += 1;
         clearTimers();
-        try {
-          s.recog?.abort?.();
-        } catch {
-          // ignore
-        }
+        releaseRecognizer(s.recog);
         s.recog = null;
         if (s.session) {
           void apiFetch(`/messages/live/${encodeURIComponent(s.session)}/interrupt`, { method: "POST" }).catch(() => {});
@@ -699,11 +721,7 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
       s.starting = false;
       clearTimers();
       clearPolling();
-      try {
-        s.recog?.abort?.();
-      } catch {
-        // ignore
-      }
+      releaseRecognizer(s.recog);
       s.recog = null;
       if (s.session) {
         void apiFetch(`/messages/live/${encodeURIComponent(s.session)}/interrupt`, { method: "POST" }).catch(() => {});
@@ -762,11 +780,7 @@ export default function useLiveVoice({ receiverId, senderLanguage }) {
       s.starting = false;
       clearTimers();
       clearPolling();
-      try {
-        s.recog?.abort?.();
-      } catch {
-        // ignore
-      }
+      releaseRecognizer(s.recog);
       s.recog = null;
       if (s.session) {
         void apiFetch(`/messages/live/${encodeURIComponent(s.session)}/interrupt`, { method: "POST" }).catch(() => {});
