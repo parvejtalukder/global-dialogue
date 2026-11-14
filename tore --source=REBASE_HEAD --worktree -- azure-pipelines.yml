@@ -1,0 +1,109 @@
+[1mdiff --git a/azure-pipelines.yml b/azure-pipelines.yml[m
+[1mindex 969aec1..a598b79 100644[m
+[1m--- a/azure-pipelines.yml[m
+[1m+++ b/azure-pipelines.yml[m
+[36m@@ -1,21 +1,83 @@[m
+[31m-trigger:[m
+[31m-  branches:[m
+[31m-    include:[m
+[31m-    - main[m
+[31m-stages:[m
+[31m-- stage: __default[m
+[31m-  jobs:[m
+[31m-  - job: Job[m
+[31m-    pool:[m
+[31m-      vmImage: ubuntu-latest[m
+[31m-    steps:[m
+[31m-    - task: NodeTool@0[m
+[31m-      inputs:[m
+[31m-        versionSpec: '20.x'[m
+[31m-      displayName: 'Install Node.js'[m
+[31m-    - task: CmdLine@2[m
+[31m-      displayName: 'npm install and build'[m
+[31m-      inputs:[m
+[31m-        script: |[m
+[31m-          npm install[m
+[31m-          npm run build[m
+[32m+[m[32m# Azure Pipelines definition for the Global Dialogue web app (KKI Smart Connects).[m
+[32m+[m[32m#[m
+[32m+[m[32m# WHY THIS FILE EXISTS[m
+[32m+[m[32m# `next build` PRERENDERS pages, and the root layout imports the Firebase CLIENT config, so[m
+[32m+[m[32m# the build INLINES whichever NEXT_PUBLIC_* values exist on the build machine. A build with[m
+[32m+[m[32m# none defined used to die with `auth/invalid-api-key` from `firebase/auth` (run[m
+[32m+[m[32m# #20261113.1), because CI correctly has no `.env` (GitHub Actions pulls the repository[m
+[32m+[m[32m# without it - .gitignore keeps it out). The client config now degrades gracefully, so a[m
+[32m+[m[32m# missing variable can never fail the build again; this pipeline supplies the values so the[m
+[32m+[m[32m# DEPLOYED bundle actually has working sign-in.[m
+[32m+[m[32m#[m
+[32m+[m[32m# ONE-TIME SETUP (Azure DevOps > Pipelines > Library)[m
+[32m+[m[32m# Create a variable group (e.g. `global-dialogue-web`), attach it to this pipeline, and add[m
+[32m+[m[32m# the PUBLIC browser values:[m
+[32m+[m[32m#[m
+[32m+[m[32m#   NEXT_PUBLIC_FB_apiKey             NEXT_PUBLIC_SERVER_URL         (e.g. https://<app>.azurewebsites.net/api)[m
+[32m+[m[32m#   NEXT_PUBLIC_FB_authDomain         NEXT_PUBLIC_SOCKET_URL         (same origin when the custom server serves the socket)[m
+[32m+[m[32m#   NEXT_PUBLIC_FB_projectId          NEXT_PUBLIC_REALTIME_TRANSPORT (socketio | ws - see .env.example)[m
+[32m+[m[32m#   NEXT_PUBLIC_FB_storageBucket      NEXT_PUBLIC_REALTIME_PATH      (default /api/realtime)[m
+[32m+[m[32m#   NEXT_PUBLIC_FB_messagingSenderId[m
+[32m+[m[32m#   NEXT_PUBLIC_FB_appId[m
+[32m+[m[32m#[m
+[32m+[m[32m# These ship inside the JS bundle by design, so they are NOT secrets (marking them secret is[m
+[32m+[m[32m# fine too: the `env:` block below forwards them explicitly either way).[m
+[32m+[m[32m# Server-only secrets (MONGODB_URI, FIREBASE_SERVICE_ACCOUNT_JSON, AZURE_TRANSLATOR_KEY_*,[m
+[32m+[m[32m# CLOUDINARY_*) must be App Service application settings at RUNTIME - never baked into a build.[m
+[32m+[m
+[32m+[m[32mtrigger:[m
+[32m+[m[32m  - main[m
+[32m+[m
+[32m+[m[32mpr: none[m
+[32m+[m
+[32m+[m[32mpool:[m
+[32m+[m[32m  vmImage: ubuntu-latest[m
+[32m+[m
+[32m+[m[32msteps:[m
+[32m+[m[32m  - task: NodeTool@0[m
+[32m+[m[32m    displayName: Use Node.js 26.x[m
+[32m+[m[32m    inputs:[m
+[32m+[m[32m      versionSpec: '26.x'[m
+[32m+[m
+[32m+[m[32m  - script: npm ci[m
+[32m+[m[32m    displayName: npm ci (lockfile-exact, matches the committed package-lock.json)[m
+[32m+[m
+[32m+[m[32m  # Visibility guardrail. A missing public value must NEVER fail the build (CI has no .env),[m
+[32m+[m[32m  # but shipping a bundle with sign-in disabled should be a LOUD warning, not a surprise.[m
+[32m+[m[32m  # An undefined Azure variable expands to the literal "$(NAME)", so that also counts as[m
+[32m+[m[32m  # missing - otherwise it would be inlined and look like a valid key.[m
+[32m+[m[32m  - script: |[m
+[32m+[m[32m      missing=""[m
+[32m+[m[32m      for v in NEXT_PUBLIC_FB_apiKey NEXT_PUBLIC_FB_authDomain NEXT_PUBLIC_FB_projectId NEXT_PUBLIC_FB_appId; do[m
+[32m+[m[32m        val="${!v:-}"[m
+[32m+[m[32m        if [ -z "$val" ] || [ "$val" = "\$($v)" ]; then missing="$missing $v"; fi[m
+[32m+[m[32m      done[m
+[32m+[m[32m      if [ -n "$missing" ]; then[m
+[32m+[m[32m        echo "##vso[task.logissue type=warning]Public browser configuration missing:$missing"[m
+[32m+[m[32m        echo "The build continues, but sign-in stays disabled in the shipped bundle."[m
+[32m+[m[32m      fi[m
+[32m+[m[32m    displayName: Check public browser configuration[m
+[32m+[m[32m    env:[m
+[32m+[m[32m      NEXT_PUBLIC_FB_apiKey: $(NEXT_PUBLIC_FB_apiKey)[m
+[32m+[m[32m      NEXT_PUBLIC_FB_authDomain: $(NEXT_PUBLIC_FB_authDomain)[m
+[32m+[m[32m      NEXT_PUBLIC_FB_projectId: $(NEXT_PUBLIC_FB_projectId)[m
+[32m+[m[32m      NEXT_PUBLIC_FB_appId: $(NEXT_PUBLIC_FB_appId)[m
+[32m+[m
+[32m+[m[32m  - script: npm run build[m
+[32m+[m[32m    displayName: npm run build[m
+[32m+[m
+[32m+[m[32m    # Explicit forwarding so the public config is inlined even when the variables are stored[m
+[32m+[m[32m    # as SECRET (Azure does not auto-export secret variables to the process environment).[m
+[32m+[m[32m    # Undefined values arrive as the literal "$(NAME)"; the client config treats that as[m
+[32m+[m[32m    # missing and reports it instead of building a silently broken bundle.[m
+[32m+[m[32m    env:[m
+[32m+[m[32m      NEXT_PUBLIC_FB_apiKey: $(NEXT_PUBLIC_FB_apiKey)[m
+[32m+[m[32m      NEXT_PUBLIC_FB_authDomain: $(NEXT_PUBLIC_FB_authDomain)[m
+[32m+[m[32m      NEXT_PUBLIC_FB_projectId: $(NEXT_PUBLIC_FB_projectId)[m
+[32m+[m[32m      NEXT_PUBLIC_FB_storageBucket: $(NEXT_PUBLIC_FB_storageBucket)[m
+[32m+[m[32m      NEXT_PUBLIC_FB_messagingSenderId: $(NEXT_PUBLIC_FB_messagingSenderId)[m
+[32m+[m[32m      NEXT_PUBLIC_FB_appId: $(NEXT_PUBLIC_FB_appId)[m
+[32m+[m[32m      NEXT_PUBLIC_SERVER_URL: $(NEXT_PUBLIC_SERVER_URL)[m
+[32m+[m[32m      NEXT_PUBLIC_SOCKET_URL: $(NEXT_PUBLIC_SOCKET_URL)[m
+[32m+[m[32m      NEXT_PUBLIC_REALTIME_TRANSPORT: $(NEXT_PUBLIC_REALTIME_TRANSPORT)[m
+[32m+[m[32m      NEXT_PUBLIC_REALTIME_PATH: $(NEXT_PUBLIC_REALTIME_PATH)[m
