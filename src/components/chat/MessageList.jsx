@@ -12,6 +12,8 @@ const MessageList = ({
   bottomRef,
   onRequestDelete,
   deletingMessageId,
+  onSaveEdit,
+  savingEditId,
 }) => {
   return (
     <div className="flex-1 overflow-y-auto px-4 py-5 sm:px-6">
@@ -42,6 +44,11 @@ const MessageList = ({
                 deleting={
                   Boolean(deletingMessageId) &&
                   String(message._id ?? "") === String(deletingMessageId)
+                }
+                onSaveEdit={onSaveEdit}
+                savingEdit={
+                  Boolean(savingEditId) &&
+                  String(message._id ?? "") === String(savingEditId)
                 }
               />
             </MessageBoundary>

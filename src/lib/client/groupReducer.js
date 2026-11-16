@@ -1,5 +1,6 @@
 // Client-side group helpers (pure). Revision-aware merging + reader-language
 // selection so history and live events combine consistently.
+import { isDeletedMessage } from "../shared/messages.js";
 
 export const mergeTurns = (existing, incoming) => {
   const map = new Map();
@@ -8,6 +9,14 @@ export const mergeTurns = (existing, incoming) => {
     const key = String(turn.turnId);
     const prev = map.get(key);
     if (!prev) {
+      map.set(key, turn);
+      continue;
+    }
+    // A DELETE is TERMINAL, whichever copy it came from: a flagged turn always wins over
+    // an unflagged one. Without this a stale local/history/live copy could merge its
+    // transcript (and translations) back over a message the server already cleared.
+    if (isDeletedMessage(prev) && !isDeletedMessage(turn)) continue;
+    if (isDeletedMessage(turn)) {
       map.set(key, turn);
       continue;
     }
@@ -23,6 +32,8 @@ export const mergeTurns = (existing, incoming) => {
     map.set(key, {
       ...prev,
       ...turn,
+      // A higher revision is an EDIT (typed messages) or a newer snapshot (voice), so the
+      // newer transcript always wins; an equal revision simply takes the incoming copy.
       transcript: nextRev >= prevRev ? turn.transcript : prev.transcript,
       translations: { ...(prev.translations || {}), ...(turn.translations || {}) },
     });
@@ -32,6 +43,7 @@ export const mergeTurns = (existing, incoming) => {
 
 // What a given reader should see, with an accurate source/stale label.
 export const readerText = (turn, language) => {
+  if (isDeletedMessage(turn)) return { text: "", showing: "source", stale: false };
   const original = turn?.transcript?.originalText || "";
   const lang = (language || "").trim().toLowerCase();
   const source = (turn?.speakerLanguage || "").trim().toLowerCase();

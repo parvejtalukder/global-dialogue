@@ -8,6 +8,8 @@ import { ObjectId } from "mongodb";
 import { ApiError } from "./http.js";
 import { queueEnabled, requestTranslation } from "../queue/executor.js";
 import { getRealtimeBus } from "../realtime/bus.js";
+import { validateImageBuffer, MESSAGE_IMAGE_MAX_BYTES, ALLOWED_IMAGE_LABEL } from "./image.js";
+import { IMAGE_MAX_MB } from "../shared/limits.js";
 import {
   isSystemAdmin,
   privilegeRank,
@@ -18,6 +20,10 @@ export const FLOOR = { IDLE: "idle", GRANTED: "granted", RECORDING: "recording",
 export const TURN_STATE = { RECORDING: "recording", FINALIZING: "finalizing", FINAL: "final", FAILED: "failed" };
 export const MEMBER_ROLE = { MEMBER: "member", GROUP_ADMIN: "groupAdmin" };
 export const REQUEST_STATE = { PENDING: "pending", APPROVED: "approved", REJECTED: "rejected" };
+// A group message is a turn: `voice` is an ordinary speaking turn, `text`/`image` are the
+// two typed kinds a floor holder may post. Documents written before this field existed
+// carry no `kind` and are therefore voice.
+export const GROUP_MESSAGE_KIND = { VOICE: "voice", TEXT: "text", IMAGE: "image" };
 
 // Speaking lease / heartbeat bounds.
 export const GROUP_START_DEADLINE_MS = 20000; // granted-but-not-started auto-release
@@ -33,6 +39,13 @@ const MAX_NAME = 80;
 const MAX_DESC = 500;
 const MAX_RULES = 4000;
 const MAX_TRANSCRIPT = 4000;
+// A typed group message is bounded exactly like a voice transcript: both end up in the
+// same `transcript.originalText` slot, so one cap keeps the contract single-valued.
+const MAX_MESSAGE_TEXT = 4000;
+// Content-bearing fields a soft delete clears. The transcript carries BOTH the spoken
+// transcript and a typed message (they are the same slot by design), so clearing it
+// removes the words from every render path; the image is cleared for the same reason.
+const SOFT_DELETED_TURN_FIELDS = ["transcript", "translations", "imageMessage"];
 const oid = (v) => new ObjectId(String(v));
 
 // Turn ids are stored as NUMBERS (the per-group monotonic counter in `counters`), but they
@@ -77,17 +90,43 @@ export const publicTurn = (turn) => ({
   _id: String(turn._id),
   groupId: String(turn.groupId),
   turnId: turn.turnId,
+  // `voice` unless a typed message was posted. The client renders the three kinds
+  // differently but keeps ONE timeline.
+  kind: turn.kind || GROUP_MESSAGE_KIND.VOICE,
   speakerId: String(turn.speakerId),
   speakerLanguage: turn.speakerLanguage || null,
   state: turn.state,
-  transcript: turn.transcript,
+  transcript: turn.transcript ?? null,
+  imageMessage: turn.imageMessage ?? null,
   translations: turn.translations || {},
+  // Soft delete + edit markers. A deleted turn is TERMINAL on the client too: only the
+  // identity survives (content fields are cleared here and in the database).
+  isDeleted: turn.isDeleted === true,
+  deletedAt: turn.deletedAt || null,
+  editedAt: turn.editedAt || null,
   startedAt: turn.startedAt || null,
   turnDeadlineAt: turn.turnDeadlineAt || null,
   finalizeReason: turn.finalizeReason || null,
   createdAt: turn.createdAt,
   updatedAt: turn.updatedAt,
 });
+
+// The ONLY mutation a group-message delete performs: flag it, stamp it, clear the
+// content. Mirrors the DM soft delete (`lib/server/messages.js`) so both sides of the
+// product describe a deleted message the same way.
+export const buildTurnSoftDeleteUpdate = ({ now = () => new Date() } = {}) => {
+  const ts = now();
+  return {
+    $set: { isDeleted: true, deletedAt: ts, updatedAt: ts },
+    $unset: Object.fromEntries(SOFT_DELETED_TURN_FIELDS.map((field) => [field, ""])),
+  };
+};
+
+// Who may delete: the message's author, or a moderator (group admin / system admin).
+// Compared as strings so ObjectId/string storage both work.
+export const canDeleteTurn = ({ turn, actorId, canModerate }) =>
+  Boolean(turn) && (String(turn.speakerId) === String(actorId) || Boolean(canModerate));
+
 
 export const publicFloor = (floor) =>
   floor
@@ -109,6 +148,10 @@ export const createGroupService = ({
   translateText,
   getIO,
   runTranslation,
+  // Message-image storage, injected exactly like the DB/translator/socket so the whole
+  // message lifecycle stays unit-testable without Cloudinary. Wired in groupsFactory.js.
+  uploadImage = null,
+  destroyImage = null,
   now = () => new Date(),
 }) => {
   const col = async (name) => (await getDB()).collection(name);
@@ -191,6 +234,23 @@ export const createGroupService = ({
     if (await getMembership(groupId, userId)) return true;
     const user = await (await col("users")).findOne({ _id: toObjectId(userId) });
     return isSystemAdmin(user);
+  };
+
+  // THE FLOOR IS THE POSTING PERMISSION. Posting a message into the room (typed text or
+  // an image) requires the CURRENT floor - granted or actively recording - exactly like
+  // speaking does, so one member's words never collide with another's turn. Read from the
+  // DATABASE, never from the request, and re-checked on EVERY write.
+  const requireFloorHolder = async (groupId, actor) => {
+    const gid = toObjectId(groupId);
+    const floor = (await (await col("groups")).findOne({ _id: gid }))?.floor;
+    const holds =
+      floor &&
+      String(floor.speakerId ?? "") === String(actor._id) &&
+      (floor.state === FLOOR.GRANTED || floor.state === FLOOR.RECORDING);
+    if (!holds) {
+      throw new ApiError(403, "You need the floor before you can post in this group.");
+    }
+    return floor;
   };
 
   // ---- groups ----
@@ -644,7 +704,7 @@ export const createGroupService = ({
     turnId = toTurnId(turnId);
     const turns = await col("group_turns");
     const finalized = await turns.findOneAndUpdate(
-      { groupId: oid(groupId), turnId, state: TURN_STATE.RECORDING },
+      { groupId: oid(groupId), turnId, state: TURN_STATE.RECORDING, isDeleted: { $ne: true } },
       { $set: { state: TURN_STATE.FINAL, finalizedAt: now(), updatedAt: now(), finalizeReason: reason || "ended" } },
       { returnDocument: "after" }
     );
@@ -853,7 +913,9 @@ export const createGroupService = ({
     // (or the final pass) uses a different key, so neither is blocked; an older
     // live pass can never re-claim a key it already used.
     const claim = await turns.findOneAndUpdate(
-      { groupId: gid, turnId, [`translations.${lang}.pendingKey`]: { $ne: key } },
+      // `isDeleted` HARD STOP: a soft-deleted turn must never be repopulated by a late or
+      // queued translation (a deletion clears its transcript AND translations on purpose).
+      { groupId: gid, turnId, isDeleted: { $ne: true }, [`translations.${lang}.pendingKey`]: { $ne: key } },
       { $set: { [`translations.${lang}.pendingKey`]: key, [`translations.${lang}.status`]: "pending", [`translations.${lang}.updatedAt`]: now() } },
       { returnDocument: "after" }
     );
@@ -866,7 +928,7 @@ export const createGroupService = ({
       // Isolated failure: only THIS language is marked failed; prior readable
       // text (if any) is preserved and other languages are untouched.
       const failed = await turns.findOneAndUpdate(
-        { groupId: gid, turnId, [`translations.${lang}.pendingKey`]: key },
+        { groupId: gid, turnId, isDeleted: { $ne: true }, [`translations.${lang}.pendingKey`]: key },
         { $set: { [`translations.${lang}.status`]: "failed", [`translations.${lang}.errorCode`]: (error && error.code) || "translate_error", [`translations.${lang}.updatedAt`]: now() } },
         { returnDocument: "after" }
       );
@@ -874,7 +936,7 @@ export const createGroupService = ({
       return { lang, failed: true };
     }
     const committed = await turns.findOneAndUpdate(
-      { groupId: gid, turnId, [`translations.${lang}.pendingKey`]: key },
+      { groupId: gid, turnId, isDeleted: { $ne: true }, [`translations.${lang}.pendingKey`]: key },
       { $set: { [`translations.${lang}.text`]: out, [`translations.${lang}.revision`]: revision, [`translations.${lang}.mode`]: mode, [`translations.${lang}.status`]: "done", [`translations.${lang}.updatedAt`]: now() } },
       { returnDocument: "after" }
     );
@@ -1054,6 +1116,9 @@ export const createGroupService = ({
         speakerId: actor._id,
         state: TURN_STATE.RECORDING,
         sessionId,
+        // A soft-deleted turn refuses every content write (its words were cleared on
+        // purpose), so a snapshot racing a delete can never repopulate it.
+        isDeleted: { $ne: true },
         "transcript.transcriptRevision": { $lt: revision },
       },
       { $set: { "transcript.originalText": text, "transcript.transcriptRevision": revision, "transcript.revision": revision, leaseExpiresAt: new Date(now().getTime() + GROUP_HEARTBEAT_MS), updatedAt: now() } },
@@ -1101,7 +1166,7 @@ export const createGroupService = ({
     const text = String(originalText || "").slice(0, MAX_TRANSCRIPT);
     const turns = await col("group_turns");
     const finalized = await turns.findOneAndUpdate(
-      { groupId: gid, turnId, speakerId: actor._id, state: TURN_STATE.RECORDING },
+      { groupId: gid, turnId, speakerId: actor._id, state: TURN_STATE.RECORDING, isDeleted: { $ne: true } },
       { $set: { state: TURN_STATE.FINAL, "transcript.originalText": text, "transcript.transcriptRevision": revision, "transcript.revision": revision, finalizedAt: now(), updatedAt: now() } },
       { returnDocument: "after" }
     );
@@ -1147,6 +1212,258 @@ export const createGroupService = ({
 
 
   // ---- history ----
+  // ---- typed messages (FLOOR-GATED) --------------------------------------------
+  // A typed message is a FINAL `group_turns` document, so it shares the room's ONE
+  // transport with speaking turns: per-reader-language translations, the `groupTurn`
+  // realtime event, the (updatedAt, _id) catch-up cursor and the membership rules. It
+  // consumes its OWN monotonic turn id, so it can never collide with the floor's turn
+  // id (that one was allocated when the floor was granted).
+  const normalizeMessageText = (originalText) => {
+    const text = String(originalText ?? "").trim();
+    if (!text) throw new ApiError(400, "Message text is required.");
+    if (text.length > MAX_MESSAGE_TEXT) throw new ApiError(413, "Message is too long.");
+    return text;
+  };
+
+  // SENDING REQUIRES THE FLOOR (see requireFloorHolder).
+  async function sendGroupText({ actor, groupId, originalText }) {
+    await requireParticipation(groupId, actor);
+    // Lazy expiry FIRST: an over-time turn releases the floor before this post is judged,
+    // so the release and the refusal can never contradict each other.
+    await enforceTurnDeadline(groupId);
+    await requireFloorHolder(groupId, actor);
+    const text = normalizeMessageText(originalText);
+
+    const gid = toObjectId(groupId);
+    const turnId = await nextTurnId(groupId);
+    const ts = now();
+    const doc = {
+      groupId: gid,
+      turnId,
+      kind: GROUP_MESSAGE_KIND.TEXT,
+      speakerId: actor._id,
+      speakerLanguage: (actor.language || "").trim().toLowerCase() || null,
+      state: TURN_STATE.FINAL,
+      transcript: { originalText: text, revision: 0, transcriptRevision: 0 },
+      translations: {},
+      isDeleted: false,
+      startedAt: ts,
+      finalizedAt: ts,
+      createdAt: ts,
+      updatedAt: ts,
+    };
+    const turns = await col("group_turns");
+    const res = await turns.insertOne(doc);
+    // Translate for the room's active languages (queue-aware: queue mode persists durable
+    // intents and never calls a provider from the request path).
+    if (doc.speakerLanguage) {
+      await scheduleTranslations({
+        groupId,
+        turnId,
+        revision: 0,
+        text,
+        sourceLanguage: doc.speakerLanguage,
+        mode: "final",
+      });
+    }
+    const fresh =
+      (await turns.findOne({ _id: res.insertedId })) ?? { ...doc, _id: res.insertedId };
+    emit(`group:${groupId}`, "groupTurn", publicTurn(fresh));
+    return { turn: publicTurn(fresh) };
+  }
+
+  // EDITING is TEXT ONLY and AUTHOR ONLY: a voice turn's transcript and an image are
+  // refused, and a deleted message can never be rewritten.
+  async function editGroupText({ actor, groupId, turnId, originalText }) {
+    turnId = toTurnId(turnId); // URL-path turn ids are strings; the stored id is a number
+    await requireParticipation(groupId, actor);
+    const text = normalizeMessageText(originalText);
+
+    const gid = toObjectId(groupId);
+    const turns = await col("group_turns");
+    const existing = await turns.findOne({ groupId: gid, turnId });
+    if (!existing) throw new ApiError(404, "Message not found.");
+    if (String(existing.speakerId) !== String(actor._id)) {
+      throw new ApiError(403, "You can only edit your own messages.");
+    }
+    if (existing.isDeleted === true) throw new ApiError(409, "A deleted message cannot be edited.");
+    if ((existing.kind || GROUP_MESSAGE_KIND.VOICE) !== GROUP_MESSAGE_KIND.TEXT) {
+      throw new ApiError(400, "Only text messages can be edited.");
+    }
+
+    const previousRevision = Number(existing.transcript?.transcriptRevision ?? 0);
+    const revision = previousRevision + 1;
+    const ts = now();
+    const updated = await turns.findOneAndUpdate(
+      {
+        _id: existing._id,
+        speakerId: actor._id,
+        isDeleted: { $ne: true },
+        // Optimistic guard: an edit applies to the revision it was based on, so two
+        // writers can never interleave their words into one message.
+        "transcript.transcriptRevision": previousRevision,
+      },
+      {
+        $set: {
+          "transcript.originalText": text,
+          "transcript.transcriptRevision": revision,
+          "transcript.revision": revision,
+          editedAt: ts,
+          updatedAt: ts,
+        },
+      },
+      { returnDocument: "after" }
+    );
+    if (!updated) throw new ApiError(409, "This message changed before your edit was applied.");
+    // The NEW revision re-translates (the dedup key is per revision), so every reader
+    // language catches up with the edited words instead of showing the old ones.
+    if (updated.speakerLanguage) {
+      await scheduleTranslations({
+        groupId,
+        turnId,
+        revision,
+        text,
+        sourceLanguage: updated.speakerLanguage,
+        mode: "final",
+      });
+    }
+    const fresh = (await turns.findOne({ _id: existing._id })) ?? updated;
+    emit(`group:${groupId}`, "groupTurn", publicTurn(fresh));
+    return { turn: publicTurn(fresh) };
+  }
+
+  // DELETING is soft, exactly like a DM: the document stays (so the timeline never shifts
+  // for anyone and the catch-up cursor keeps working) but its content fields are cleared,
+  // so no render path - bubble, translation or catch-up - can show the words again.
+  // The AUTHOR may delete their own message; a MODERATOR (group admin / system admin) may
+  // delete any, which is what a moderated room needs.
+  async function deleteGroupMessage({ actor, groupId, turnId }) {
+    turnId = toTurnId(turnId); // URL-path turn ids are strings; the stored id is a number
+    const membership = await requireParticipation(groupId, actor);
+
+    const gid = toObjectId(groupId);
+    const turns = await col("group_turns");
+    const existing = await turns.findOne({ groupId: gid, turnId });
+    if (!existing) throw new ApiError(404, "Message not found.");
+
+    const canModerate = canActAsGroupAdmin({
+      actorRank: privilegeRank({ user: actor, membership }),
+    });
+    if (!canDeleteTurn({ turn: existing, actorId: actor._id, canModerate })) {
+      throw new ApiError(403, "You can only delete your own messages.");
+    }
+
+    // Idempotent: deleting twice changes nothing and must NOT fan out a second event.
+    if (existing.isDeleted === true) {
+      return { turn: publicTurn(existing), alreadyDeleted: true };
+    }
+    // A turn that is still RECORDING must end first: deleting it mid-turn would leave the
+    // floor held by a message that no longer exists (and its finalize could not write).
+    // Typed messages are FINAL by construction, so this never blocks text/image deletion.
+    if (existing.state === TURN_STATE.RECORDING) {
+      throw new ApiError(409, "This speaking turn is still in progress. Stop it before deleting.");
+    }
+
+    const ts = now();
+    const updated = await turns.findOneAndUpdate(
+      { _id: existing._id, isDeleted: { $ne: true } },
+      buildTurnSoftDeleteUpdate({ now: () => ts }),
+      { returnDocument: "after" }
+    );
+    if (!updated) {
+      // Lost the race: it was already deleted between the read and the write.
+      const current = await turns.findOne({ _id: existing._id });
+      return {
+        turn: publicTurn(current ?? { ...existing, isDeleted: true, deletedAt: ts }),
+        alreadyDeleted: true,
+      };
+    }
+    emit(`group:${groupId}`, "groupTurn", publicTurn(updated));
+    return { turn: publicTurn(updated), alreadyDeleted: false };
+  }
+
+  // IMAGE SENDING also requires the floor. The file is validated by CONTENT (magic bytes,
+  // never the declared type or filename), uploaded to the same `kki/messages` folder as a
+  // DM image, and only then linked to a turn; a failed insert destroys EXACTLY the asset
+  // this call created.
+  async function sendGroupImage({ actor, groupId, file, clientId = null }) {
+    await requireParticipation(groupId, actor);
+    await enforceTurnDeadline(groupId);
+    await requireFloorHolder(groupId, actor);
+
+    if (typeof uploadImage !== "function") {
+      throw new ApiError(500, "Image storage is not configured.");
+    }
+    if (!file || typeof file === "string") {
+      throw new ApiError(400, "Image file is required.");
+    }
+
+    const gid = toObjectId(groupId);
+    const turns = await col("group_turns");
+
+    // Idempotency: a duplicate submit for the same client id returns the original turn
+    // and never uploads or inserts twice.
+    if (clientId) {
+      const existing = await turns.findOne({
+        groupId: gid,
+        speakerId: actor._id,
+        "imageMessage.clientId": clientId,
+      });
+      if (existing) return { turn: publicTurn(existing), duplicate: true };
+    }
+
+    const buffer = Buffer.from(await file.arrayBuffer());
+    const check = validateImageBuffer(buffer, { maxBytes: MESSAGE_IMAGE_MAX_BYTES });
+    if (!check.ok) {
+      if (check.reason === "too_large") {
+        throw new ApiError(413, `Image must be ${IMAGE_MAX_MB} MB or smaller.`);
+      }
+      throw new ApiError(400, `Only ${ALLOWED_IMAGE_LABEL} images are allowed.`);
+    }
+
+    let asset;
+    try {
+      asset = await uploadImage(buffer, { type: check.type });
+    } catch {
+      throw new ApiError(502, "Image upload failed. Please try again.");
+    }
+    if (!asset || !asset.url) {
+      throw new ApiError(502, "Image upload failed. Please try again.");
+    }
+
+    const turnId = await nextTurnId(groupId);
+    const ts = now();
+    const doc = {
+      groupId: gid,
+      turnId,
+      kind: GROUP_MESSAGE_KIND.IMAGE,
+      speakerId: actor._id,
+      speakerLanguage: (actor.language || "").trim().toLowerCase() || null,
+      state: TURN_STATE.FINAL,
+      // An image carries no words in any language, so it is never translated.
+      imageMessage: { ...asset, clientId: clientId || null },
+      translations: {},
+      isDeleted: false,
+      startedAt: ts,
+      finalizedAt: ts,
+      createdAt: ts,
+      updatedAt: ts,
+    };
+
+    let insertedId;
+    try {
+      const res = await turns.insertOne(doc);
+      insertedId = res.insertedId;
+    } catch {
+      if (typeof destroyImage === "function") await destroyImage(asset.publicId);
+      throw new ApiError(500, "Could not save the image message.");
+    }
+
+    const fresh = (await turns.findOne({ _id: insertedId })) ?? { ...doc, _id: insertedId };
+    emit(`group:${groupId}`, "groupTurn", publicTurn(fresh));
+    return { turn: publicTurn(fresh), duplicate: false };
+  }
+
   async function listTurns({ actor, groupId, limit = 50 }) {
     await requireGroupAccess(groupId, actor);
     const gid = oid(groupId);
@@ -1262,6 +1579,11 @@ export const createGroupService = ({
     clearHands,
     setTurnLimit,
     listHands,
+    // Typed (floor-gated) messaging: send text/image, edit my own text, delete.
+    sendGroupText,
+    sendGroupImage,
+    editGroupText,
+    deleteGroupMessage,
     grantFloor,
     endTurn,
     transferFloor,

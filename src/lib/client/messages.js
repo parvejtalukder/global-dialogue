@@ -68,6 +68,42 @@ export const applyMessageDeleted = (messages, payload) => {
   return changed ? next : messages;
 };
 
+// ---- TEXT EDIT ---------------------------------------------------------------
+// Apply a `messageEdited` payload (or the PATCH response) to the local list. Only the
+// SAME id is touched, and only its content slots: an edit changes the words, never the
+// identity or the position, so the timeline cannot shift for either participant.
+//
+// A deleted message stays TERMINAL: an edit that crossed a delete on the wire must not
+// put text back into a bubble the server already cleared (mirrors applyMessageDeleted).
+// Untouched lists keep their IDENTITY so React does not re-render the whole conversation.
+export const applyMessageEdited = (messages, payload) => {
+  const id = String(payload?._id ?? payload?.messageId ?? "");
+  if (!id) return messages;
+  if (payload?.isDeleted === true) return messages;
+
+  let changed = false;
+  const next = messages.map((message) => {
+    if (String(message?._id ?? "") !== id) return message;
+    if (message.isDeleted === true) return message; // deleted is final
+
+    changed = true;
+    return {
+      ...message,
+      // Merge the content slots so a thin payload cannot drop fields the bubble needs
+      // (an edited message keeps whatever the server did not resend).
+      textMessage: payload.textMessage
+        ? { ...message.textMessage, ...payload.textMessage }
+        : message.textMessage,
+      editedAt: payload.editedAt ?? message.editedAt ?? null,
+      // Keep the catch-up cursor in step with the server (`/messages/updates` pages by
+      // `updatedAt`), so the same edit is not re-fetched after every reconnect.
+      updatedAt: payload.updatedAt ?? message.updatedAt ?? null,
+    };
+  });
+
+  return changed ? next : messages;
+};
+
 // Resolve image sources from either a legacy string or the stored object.
 export const resolveImageSources = (message) => {
   const raw = message?.imageMessage;

@@ -52,6 +52,10 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
   const [busy, setBusy] = useState(false);
   const [speaking, setSpeaking] = useState(false);
   const [speakerStatus, setSpeakerStatus] = useState("idle"); // idle|waiting|recording|finalizing
+  // Floor-gated typed messaging: an in-flight send (so the composer cannot double-submit)
+  // and the turnId whose DELETE is in flight (so that bubble can show a spinner).
+  const [sendingMessage, setSendingMessage] = useState(false);
+  const [deletingMessageId, setDeletingMessageId] = useState("");
   // Reader language: what THIS member reads the room in. LOCKED to the saved profile
   // language (users.language) — the room offers no manual selector — and re-locked by
   // the effect below whenever the profile language changes.
@@ -378,6 +382,99 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
     },
     [gid, reloadJoinRequests, refreshDetail]
   );
+
+  // ---- typed messages (FLOOR-GATED) -------------------------------------------
+  // Both actions POST into the room's ONE timeline and merge the authoritative server
+  // turn into local state: the `groupTurn` echo is usually first, and the merge is
+  // idempotent, so applying both is safe. Each REJECTS on failure so a composer/editor can
+  // keep the user's words instead of silently discarding them.
+  const mergeTurn = (turn) => {
+    if (!turn || turn.turnId == null) return null;
+    setTurns((prev) => mergeTurns(prev, [turn]));
+    return turn;
+  };
+
+  // Send typed text. The SERVER decides whether this member may post (floor + membership);
+  // `iHoldFloor` is only what makes the composer visible.
+  const sendMessage = useCallback(async (text) => {
+    const id = groupIdRef.current;
+    const value = String(text ?? "").trim();
+    if (!id || !value || sendingMessage) return null;
+    setSendingMessage(true);
+    setError("");
+    try {
+      const res = await apiFetch(`/groups/${encodeURIComponent(id)}/messages`, {
+        method: "POST",
+        body: JSON.stringify({ text: value }),
+      });
+      return mergeTurn(res?.data?.turn);
+    } catch (err) {
+      setError(err?.message || "Could not send the message.");
+      throw err;
+    } finally {
+      setSendingMessage(false);
+    }
+  }, [sendingMessage]);
+
+  // Send an image (same floor rule as text). `clientId` makes a retry idempotent.
+  const sendMessageImage = useCallback(async (file, clientId) => {
+    const id = groupIdRef.current;
+    if (!id || !file) return null;
+    const form = new FormData();
+    form.append("image", file);
+    if (clientId) form.append("clientId", clientId);
+    setError("");
+    try {
+      const res = await apiFetch(`/groups/${encodeURIComponent(id)}/messages/image`, {
+        method: "POST",
+        body: form,
+      });
+      return mergeTurn(res?.data?.turn);
+    } catch (err) {
+      setError(err?.message || "Could not send the image.");
+      throw err;
+    }
+  }, []);
+
+  // Edit my own TEXT message. The server re-checks authorship, the message kind and the
+  // revision, so the optimistic local merge below cannot be used to forge anything.
+  const editMessage = useCallback(async (turnId, text) => {
+    const id = groupIdRef.current;
+    const value = String(text ?? "").trim();
+    if (!id || turnId == null || !value) return null;
+    setError("");
+    try {
+      const res = await apiFetch(
+        `/groups/${encodeURIComponent(id)}/messages/${encodeURIComponent(String(turnId))}`,
+        { method: "PATCH", body: JSON.stringify({ text: value }) }
+      );
+      return mergeTurn(res?.data?.turn);
+    } catch (err) {
+      setError(err?.message || "Could not edit the message.");
+      throw err;
+    }
+  }, []);
+
+  // Delete a message: the author, or a moderator (the server decides which).
+  const deleteMessage = useCallback(async (turnId) => {
+    const id = groupIdRef.current;
+    if (!id || turnId == null) return null;
+    const key = String(turnId);
+    setDeletingMessageId(key);
+    setError("");
+    try {
+      const res = await apiFetch(
+        `/groups/${encodeURIComponent(id)}/messages/${encodeURIComponent(key)}`,
+        { method: "DELETE" }
+      );
+      return mergeTurn(res?.data?.turn);
+    } catch (err) {
+      setError(err?.message || "Could not delete the message.");
+      throw err;
+    } finally {
+      setDeletingMessageId("");
+    }
+  }, []);
 
   // System-admin-only (enforced server-side). Shows the create controls.
   const createGroup = useCallback(
@@ -782,6 +879,13 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
     createGroup,
     startSpeaking,
     stopSpeaking,
+    // Typed (floor-gated) messaging.
+    sendMessage,
+    sendMessageImage,
+    editMessage,
+    deleteMessage,
+    sendingMessage,
+    deletingMessageId,
   };
 };
 

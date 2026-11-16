@@ -52,6 +52,17 @@ const MAX_TRANSLATION_ATTEMPTS = 5;
 // only uses `$setOnInsert` and must still create the row for a new session.
 const NOT_DELETED = { isDeleted: { $ne: true } };
 
+// Defensive read of the `transcript` subdocument. A live message ALWAYS owns one
+// (startSession creates it, and every later write uses dot-notation `$set`, which creates a
+// missing parent), so a record WITHOUT a usable transcript was produced by something else
+// (legacy data, a partial restore, a manual edit). Reading through it would throw a
+// TypeError in the middle of a live request, so callers read via this helper and answer with
+// the CONTROLLED `invalid_state` outcome instead of crashing.
+const readTranscript = (doc) => {
+  const transcript = doc ? doc.transcript : null;
+  return transcript && typeof transcript === "object" ? transcript : null;
+};
+
 export const publicLiveMessage = (doc) => ({
   _id: String(doc._id),
   sessionId: doc.sessionId,
@@ -606,20 +617,35 @@ export const createLiveService = ({
     const col = await messages();
     const ts = now();
     const claim = claimId();
+    // What the CLIENT sent as the unstable hypothesis. It is the only copy that may still
+    // need PERSISTING (see the interim-only branch below).
     const incomingHypothesis = String(provisionalText || "").trim();
+    // Hypothesis recovered from the record itself (see the fallback layer below).
+    let storedHypothesis = "";
 
     // An EMPTY finalize request must NEVER overwrite speech that was already accepted on
     // the server (the gateway submits every revision itself, so the client may legitimately
     // send an empty body). Fall back to the STORED transcript before deciding "empty".
     if (!String(originalText || "").trim()) {
       const stored = await col.findOne({ sessionId, senderId });
-      if (stored && stored.transcript) {
-        originalText = String(stored.transcript.originalText || "").trim();
+      const storedTranscript = readTranscript(stored);
+      if (storedTranscript) {
+        originalText = String(storedTranscript.originalText || "").trim();
         if (!incomingHypothesis) {
-          provisionalText = String(stored.transcript.provisionalText || "").trim();
+          // FALLBACK INTERIM LAYER: recover the hypothesis already on the record (an empty
+          // body, a queued replay, or a client that lost its last snapshot) so partial
+          // speech is never reclassified as terminal "no speech".
+          storedHypothesis = String(storedTranscript.provisionalText || "").trim();
+          // Keep the call's interim-text layer in sync with what is actually there.
+          provisionalText = storedHypothesis;
         }
       }
     }
+
+    // The hypothesis THIS call must reason about, from EITHER source. It stays INTERIM data:
+    // it is never treated as confirmed speech, but it is what lets an INTERIM-ONLY recording
+    // be reported as `cancelled_interim_only` (unconfirmed, readable) instead of "no speech".
+    const effectiveHypothesis = incomingHypothesis || storedHypothesis;
 
     // NO-SPEECH / EMPTY recording: never call the provider and never leave a bubble in a
     // fake live state. This is an explicit, terminal CANCELLED state — but INTERIM-ONLY
@@ -642,13 +668,18 @@ export const createLiveService = ({
           { returnDocument: "after" }
         );
       }
-      // A hypothesis may live in the CURRENT field or in the legacy preview slot.
-      const HYPOTHESIS_PRESENT = {
-        $or: [
-          { "transcript.provisionalText": { $exists: true, $ne: "" } },
-          { "preview.sourceText": { $exists: true, $ne: "" } },
-        ],
-      };
+      // A hypothesis may live in the CURRENT field or in the legacy preview slot. When this
+      // call already KNOWS one exists (the client sent it, or it was recovered from the
+      // record above), that knowledge is used directly instead of re-deriving it from the
+      // document shape - so a stored hypothesis can never be downgraded to terminal "no speech".
+      const HYPOTHESIS_PRESENT = effectiveHypothesis
+        ? {}
+        : {
+            $or: [
+              { "transcript.provisionalText": { $exists: true, $ne: "" } },
+              { "preview.sourceText": { $exists: true, $ne: "" } },
+            ],
+          };
       const provisional = await col.findOneAndUpdate(
         { ...scope, ...HYPOTHESIS_PRESENT },
         {
@@ -735,6 +766,14 @@ export const createLiveService = ({
 
     if (updated) {
       emit(updated);
+      // Never a TypeError from a nested read: a record without a usable transcript cannot be
+      // translated at all, so answer with the CONTROLLED `invalid_state` outcome. The document
+      // stays FINALIZING/pending, and the stale-session recovery turns it into a RETRYABLE
+      // failure (recoverStale -> FAILED), so it cannot be left stuck.
+      const transcript = readTranscript(updated);
+      if (!transcript || !String(transcript.originalText || "").trim()) {
+        return { outcome: "invalid_state", doc: updated };
+      }
       const runPromise = scheduleTranslation(
         sessionId,
         {
@@ -745,9 +784,12 @@ export const createLiveService = ({
           messageId: updated._id,
           senderId: updated.senderId,
           receiverId: updated.receiverId,
-          senderLanguage: updated.transcript.senderLanguage,
-          receiverLanguage:
-            languageTarget.targetLanguage || (updated.transcript && updated.transcript.receiverLanguage),
+          // The durable session snapshot wins; the STORED transcript is the fallback and
+          // "auto" is the explicit last resort. The provider layer resolves "auto" as
+          // auto-detect (see azureTranslate AUTO_SOURCES), so an unknown source can never be
+          // silently assumed to be English.
+          senderLanguage: languageTarget.sourceLanguage || transcript.senderLanguage || "auto",
+          receiverLanguage: languageTarget.targetLanguage || transcript.receiverLanguage || "",
         },
         { awaitRun: Boolean(awaitFinal) }
       );
@@ -802,14 +844,20 @@ export const createLiveService = ({
       );
       if (!retried) return { outcome: "idempotent_final", doc };
       emit(retried);
+      // Same defensive read as the main path above: a record without a usable transcript
+      // answers with the CONTROLLED `invalid_state` outcome instead of a TypeError (and no
+      // provider request is scheduled with an unknown/empty text).
+      const retriedTranscript = readTranscript(retried);
+      if (!retriedTranscript || !String(retriedTranscript.originalText || "").trim()) {
+        return { outcome: "invalid_state", doc: retried };
+      }
       scheduleTranslation(sessionId, {
         revision,
         text: originalText,
         forState: "final",
         claim: claim2,
-        senderLanguage: retryTarget.sourceLanguage || retried.transcript.senderLanguage,
-        receiverLanguage:
-          retryTarget.targetLanguage || (retried.transcript && retried.transcript.receiverLanguage),
+        senderLanguage: retryTarget.sourceLanguage || retriedTranscript.senderLanguage || "auto",
+        receiverLanguage: retryTarget.targetLanguage || retriedTranscript.receiverLanguage || "",
       });
       return { outcome: "finalizing", doc: retried };
     }
@@ -876,17 +924,22 @@ export const createLiveService = ({
     );
     if (retried) {
       emit(retried);
+      // Same defensive read as finalizeSession: the text that must be re-translated is read
+      // through the helper, so a record without a usable transcript answers with the
+      // CONTROLLED `invalid_state` outcome instead of a TypeError.
+      const transcript = readTranscript(retried);
+      if (!transcript || !String(transcript.originalText || "").trim()) {
+        return { outcome: "invalid_state", doc: retried };
+      }
       const runPromise = scheduleTranslation(
         sessionId,
         {
           revision: retried.transcriptRevision,
-          text: retried.transcript.originalText,
+          text: transcript.originalText,
           forState: "final",
           claim,
-          senderLanguage: languageTarget.sourceLanguage || retried.transcript.senderLanguage,
-          receiverLanguage:
-            languageTarget.targetLanguage ||
-            (retried.transcript && retried.transcript.receiverLanguage),
+          senderLanguage: languageTarget.sourceLanguage || transcript.senderLanguage || "auto",
+          receiverLanguage: languageTarget.targetLanguage || transcript.receiverLanguage || "",
         },
         { awaitRun: Boolean(awaitFinal) }
       );
@@ -952,6 +1005,13 @@ export const createLiveService = ({
     );
     if (updated) {
       emit(updated);
+      // Same defensive read as finalizeSession/retryTranslation (see readTranscript): a
+      // correction on a record without a usable transcript is answered with the CONTROLLED
+      // `invalid_state` outcome instead of throwing a TypeError.
+      const transcript = readTranscript(updated);
+      if (!transcript || !String(transcript.originalText || "").trim()) {
+        return { outcome: "invalid_state", doc: updated };
+      }
       const runPromise = scheduleTranslation(
         sessionId,
         {
@@ -959,10 +1019,8 @@ export const createLiveService = ({
           text: originalText,
           forState: "final",
           claim,
-          senderLanguage: languageTarget.sourceLanguage || updated.transcript.senderLanguage,
-          receiverLanguage:
-            languageTarget.targetLanguage ||
-            (updated.transcript && updated.transcript.receiverLanguage),
+          senderLanguage: languageTarget.sourceLanguage || transcript.senderLanguage || "auto",
+          receiverLanguage: languageTarget.targetLanguage || transcript.receiverLanguage || "",
         },
         { awaitRun: Boolean(awaitFinal) }
       );

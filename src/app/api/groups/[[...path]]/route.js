@@ -1,6 +1,9 @@
 import { verifyFirebaseToken } from "@/lib/server/auth";
 import { handleApiError, ApiError, json } from "@/lib/server/http";
 import { groupService } from "@/lib/server/groupsFactory";
+import { validateImageForm } from "@/lib/server/message-image";
+import { IMAGE_MAX_MB, MULTIPART_MAX_BYTES } from "@/lib/shared/limits";
+import { isCloudinaryConfigured } from "@/lib/server/cloudinary";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -116,6 +119,38 @@ const dispatch = async ({ method, path, actor, body, request, query = {} }) => {
     return { data: await svc.generateHistoryLanguage({ actor, groupId, language: body.language, limit: body.limit }) };
   }
 
+  // ---- typed messages (FLOOR-GATED) ----
+  // POST   /messages           -> send a TEXT message (floor holders only)
+  // POST   /messages/image     -> send an IMAGE message (floor holders only, multipart)
+  // PATCH  /messages/<turnId>  -> edit MY OWN text message
+  // DELETE /messages/<turnId>  -> delete a message (author or moderator)
+  // The floor, the author and the roles are all re-derived server-side; nothing in the
+  // path or body can grant any of them.
+  if (section === "messages") {
+    if (rest[0] === "image" && method === "POST") {
+      if (!isCloudinaryConfigured) throw new ApiError(500, "Image storage is not configured.");
+      // Bound the WHOLE multipart payload before parsing it: the per-file limit alone
+      // does not bound the entire request (Vercel caps the body at 4.5 MB).
+      const declared = Number(request.headers.get("content-length"));
+      if (Number.isFinite(declared) && declared > MULTIPART_MAX_BYTES) {
+        throw new ApiError(413, `Upload is too large. Keep the image under ${IMAGE_MAX_MB} MB.`);
+      }
+      const form = await request.formData().catch(() => null);
+      const { file, clientId } = validateImageForm(form);
+      return { status: 201, data: await svc.sendGroupImage({ actor, groupId, file, clientId }) };
+    }
+    if (!rest[0] && method === "POST") {
+      return { status: 201, data: await svc.sendGroupText({ actor, groupId, originalText: body.text }) };
+    }
+    if (rest[0] && method === "PATCH") {
+      return { data: await svc.editGroupText({ actor, groupId, turnId: rest[0], originalText: body.text }) };
+    }
+    if (rest[0] && method === "DELETE") {
+      return { data: await svc.deleteGroupMessage({ actor, groupId, turnId: rest[0] }) };
+    }
+    throw new ApiError(405, "Method not allowed.");
+  }
+
   throw new ApiError(404, "Unknown group operation.");
 };
 
@@ -125,7 +160,15 @@ const handle = async (request, { params }) => {
     const query = Object.fromEntries(new URL(request.url).searchParams);
     const { uid } = await verifyFirebaseToken(request);
     const actor = await groupService().loadActor(uid);
-    const body = request.method === "GET" ? {} : await readBody(request);
+    // Only a JSON request has a JSON body. A multipart upload (a group image) must reach
+    // `request.formData()` UNCONSUMED, so the body is read here only when the caller
+    // actually declared JSON - `request.json()` on a multipart stream would throw and
+    // silently degrade every field (including the image) to an empty object.
+    const contentType = request.headers.get("content-type") || "";
+    const body =
+      request.method === "GET" || !contentType.toLowerCase().includes("application/json")
+        ? {}
+        : await readBody(request);
     const result = await dispatch({ method: request.method, path, actor, body, request, query });
     return json({ success: true, ...(result.data ? { data: result.data } : {}), ...(result.data && result.data.groups ? { groups: result.data.groups } : {}) }, result.status || 200);
   } catch (error) {

@@ -53,6 +53,9 @@ const Chat = () => {
     pendingDelete,
     deletingMessageId,
 
+    editMessage,
+    savingEditId,
+
     error,
     dismissError,
 
@@ -153,6 +156,12 @@ const Chat = () => {
               onRemoveHand={groups.removeHand}
               onClearHands={groups.clearHands}
               onSetTurnLimit={groups.setTurnLimit}
+              onSendMessage={groups.sendMessage}
+              onSendMessageImage={groups.sendMessageImage}
+              onEditMessage={groups.editMessage}
+              onDeleteMessage={groups.deleteMessage}
+              sendingMessage={groups.sendingMessage}
+              deletingMessageId={groups.deletingMessageId}
               connectionStatus={groups.connectionStatus}
               recovered={groups.recovered}
             />
@@ -173,6 +182,8 @@ const Chat = () => {
               onSendImage={handleSendImage}
               onRequestDelete={requestDeleteMessage}
               deletingMessageId={deletingMessageId}
+              onSaveEdit={editMessage}
+              savingEditId={savingEditId}
               onDismissError={dismissError}
               onExploreMembers={handleFindPeople}
               onRequestLanguageSetup={() => setShowLanguagePopup(true)}

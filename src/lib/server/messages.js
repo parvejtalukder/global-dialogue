@@ -13,6 +13,7 @@
 // MongoDB or Socket.IO, exactly like `message-image.js` and `live.js`.
 import { ObjectId } from "mongodb";
 import { ApiError } from "./http.js";
+import { MAX_MESSAGE_LENGTH } from "./request-limit.js";
 
 // Client-facing placeholder for a deleted message lives in
 // `src/lib/shared/messages.js` (the UI and the conversation list both render it).
@@ -66,6 +67,173 @@ export const participantIds = (doc) =>
   [doc.receiverId, doc.senderId]
     .filter((id) => id != null)
     .map((id) => String(id));
+
+// ---- TEXT EDIT ------------------------------------------------------------------
+// An edit only ever rewrites the ORIGINAL words of a TEXT message, so the receiver's
+// copy keeps its translation contract and `textMessage` stays the single source of
+// content. Anything with no editable text (an image, a live/voice session) and anything
+// already deleted is refused: an edit can neither resurrect nor repurpose a message.
+
+// ONLY the original sender may edit - exactly like delete: the receiver can never
+// rewrite what the sender said. Compared as strings so ObjectId/string storage both work.
+export const canEditMessage = (doc, userId) =>
+  Boolean(doc) &&
+  Boolean(userId) &&
+  String(doc.senderId ?? "") === String(userId);
+
+// Editable = a non-deleted, non-live document that actually carries original text.
+export const isEditableMessage = (doc) =>
+  Boolean(doc) &&
+  doc.isDeleted !== true &&
+  doc.kind !== "live" &&
+  Boolean(doc.textMessage) &&
+  typeof doc.textMessage.originalText === "string";
+
+// The ONLY mutation an edit performs: replace the original text and reset the
+// translation slots, because the previous translation describes the PREVIOUS words.
+// A same-language pair needs no provider round-trip and is marked done immediately.
+export const buildEditUpdate = ({
+  originalText,
+  senderLanguage = null,
+  receiverLanguage = null,
+  now = () => new Date(),
+}) => {
+  const ts = now();
+  const sameLanguage =
+    String(senderLanguage || "").trim().toLowerCase() ===
+    String(receiverLanguage || "").trim().toLowerCase();
+  const set = {
+    "textMessage.originalText": originalText,
+    "textMessage.senderLanguage": senderLanguage ?? null,
+    "textMessage.receiverLanguage": receiverLanguage ?? null,
+    "textMessage.translatedText": sameLanguage ? originalText : null,
+    "textMessage.translationStatus": sameLanguage ? "done" : "pending",
+    editedAt: ts,
+    updatedAt: ts,
+  };
+  if (!sameLanguage) {
+    // Atomic outbox marker, written WITH the edit, so a crash before the durable
+    // intent exists is recovered by queue/reconcile.js. Timestamp-derived identity
+    // makes the intent's dedupe key unique PER EDIT (the send path's key is per
+    // message, so reusing it would make the second translation a no-op).
+    set.translationQueue = {
+      state: "pending",
+      kind: "RETRY",
+      forState: "text",
+      revision: ts.getTime(),
+      claim: `edit-${ts.getTime()}`,
+      updatedAt: ts,
+    };
+  }
+  return {
+    $set: set,
+    // A stale failure reason from the previous words must not outlive the edit.
+    $unset: { "textMessage.translationErrorCode": "" },
+  };
+};
+
+// The public shape shared by the PATCH response and the `messageEdited` fan-out. It
+// carries the EDITED content (both sides must re-render the bubble), unlike the deleted
+// shape which carries identity only.
+export const publicEditedMessage = (doc) => ({
+  _id: String(doc._id),
+  senderId: doc.senderId != null ? String(doc.senderId) : null,
+  receiverId: doc.receiverId != null ? String(doc.receiverId) : null,
+  kind: doc.kind ?? null,
+  textMessage: doc.textMessage ?? null,
+  imageMessage: doc.imageMessage ?? null,
+  isDeleted: doc.isDeleted === true,
+  editedAt: doc.editedAt ?? null,
+  createdAt: doc.createdAt ?? null,
+  updatedAt: doc.updatedAt ?? null,
+});
+
+export async function editMessage({
+  db,
+  messageId,
+  userId,
+  originalText,
+  now = () => new Date(),
+  emit = null,
+}) {
+  if (!userId) throw new ApiError(401, "Authentication required.");
+  if (!isValidMessageId(messageId)) {
+    throw new ApiError(400, "Invalid message ID.");
+  }
+
+  const text = String(originalText ?? "").trim();
+  if (!text) throw new ApiError(400, "Message text is required.");
+  if (text.length > MAX_MESSAGE_LENGTH) {
+    throw new ApiError(413, "Message is too long.");
+  }
+
+  const messages = db.collection("messages");
+  const _id = new ObjectId(String(messageId));
+
+  const doc = await messages.findOne({ _id });
+  // Not-found and not-yours stay DIFFERENT answers: the caller is a participant of the
+  // conversation, so "exists but not yours" is a real signal (mirrors deleteMessage).
+  if (!doc) throw new ApiError(404, "Message not found.");
+  if (!canEditMessage(doc, userId)) {
+    throw new ApiError(403, "You can only edit your own messages.");
+  }
+  if (doc.isDeleted === true) {
+    throw new ApiError(409, "A deleted message cannot be edited.");
+  }
+  if (!isEditableMessage(doc)) {
+    throw new ApiError(400, "Only text messages can be edited.");
+  }
+
+  const updated = await messages.findOneAndUpdate(
+    // `isDeleted` guard: a concurrent delete always wins - an edit must never write
+    // text back into a document whose content the server already cleared.
+    { _id, senderId: doc.senderId, isDeleted: { $ne: true } },
+    buildEditUpdate({
+      originalText: text,
+      senderLanguage: doc.textMessage?.senderLanguage ?? null,
+      receiverLanguage: doc.textMessage?.receiverLanguage ?? null,
+      now,
+    }),
+    { returnDocument: "after" }
+  );
+
+  if (!updated) {
+    const current = await messages.findOne({ _id });
+    if (current?.isDeleted === true) {
+      throw new ApiError(409, "A deleted message cannot be edited.");
+    }
+    throw new ApiError(404, "Message not found.");
+  }
+
+  const publicMessage = publicEditedMessage(updated);
+
+  let delivery = null;
+  if (typeof emit === "function") {
+    // Best-effort realtime fan-out; persistence is the durable source of truth (the
+    // edit is just another `updatedAt` change, so catch-up replays it).
+    try {
+      delivery = (await emit(publicMessage)) ?? null;
+    } catch {
+      delivery = null;
+    }
+  }
+
+  return {
+    message: publicMessage,
+    participants: participantIds(updated),
+    // The route re-runs the translation pipeline when this is true.
+    needsTranslation: updated.textMessage?.translationStatus === "pending",
+    // Identity of the durable outbox marker written with this edit, so the route's
+    // intent carries the SAME dedupe key the reconciler would recreate.
+    translationIntent: updated.translationQueue
+      ? {
+          revision: updated.translationQueue.revision ?? null,
+          claim: updated.translationQueue.claim ?? null,
+        }
+      : null,
+    delivery,
+  };
+}
 
 export async function deleteMessage({
   db,

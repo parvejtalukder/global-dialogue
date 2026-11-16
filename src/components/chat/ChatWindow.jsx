@@ -22,6 +22,8 @@ const ChatWindow = ({
   onSendImage,
   onRequestDelete,
   deletingMessageId,
+  onSaveEdit,
+  savingEditId,
   onDismissError,
   onExploreMembers,
   onRequestLanguageSetup,
@@ -53,6 +55,8 @@ const ChatWindow = ({
             bottomRef={bottomRef}
             onRequestDelete={onRequestDelete}
             deletingMessageId={deletingMessageId}
+            onSaveEdit={onSaveEdit}
+            savingEditId={savingEditId}
           />
 
           {error && (

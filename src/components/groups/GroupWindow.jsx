@@ -2,23 +2,39 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Ban,
   ChevronLeft,
   Ellipsis,
+  Image as ImageIcon,
   LoaderCircle,
   Mic,
   MicOff,
   MoveRight,
+  Pencil,
+  Send,
   Settings,
   Square,
   Timer,
+  Trash2,
   UserMinus,
   Users,
   X,
 } from "lucide-react";
 import Drawer from "./Drawer";
+import MessageImage from "@/components/chat/MessageImage";
 import { readerText } from "@/lib/client/groupReducer";
+import { DELETED_MESSAGE_PLACEHOLDER, isDeletedMessage } from "@/lib/shared/messages";
+import { IMAGE_MAX_BYTES, IMAGE_SIZE_ERROR } from "@/lib/shared/limits";
 import { TURN_LIMIT_CHOICES_MS, turnCountdown, turnLimitLabel } from "@/lib/client/groupTimer";
 import { connectionLabel } from "@/lib/client/realtimeSocket";
+
+const IMAGE_ACCEPT = "image/jpeg,image/png,image/webp";
+const IMAGE_ALLOWED = new Set(["image/jpeg", "image/png", "image/webp"]);
+
+const newImageClientId = () =>
+  typeof crypto !== "undefined" && crypto.randomUUID
+    ? crypto.randomUUID()
+    : `img-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
 const MemberAvatar = ({ name, photoURL, size = 24 }) => {
   const [failed, setFailed] = useState(false);
@@ -44,6 +60,162 @@ const statusLabel = {
   waiting: "Permission granted — waiting to start",
   recording: "Speaking…",
   finalizing: "Finalizing…",
+};
+
+// Text + image composer. It is rendered ONLY for the member who HOLDS THE FLOOR, because
+// posting into the room is the same privilege as speaking: the server refuses everyone
+// else, so a disabled box would only invite a click that can never succeed.
+const GroupComposer = ({ sending, onSendText, onSendImage }) => {
+  const [draft, setDraft] = useState("");
+  const [file, setFile] = useState(null);
+  const [previewUrl, setPreviewUrl] = useState("");
+  const [clientId, setClientId] = useState("");
+  const [uploading, setUploading] = useState(false);
+  const [error, setError] = useState("");
+  const fileRef = useRef(null);
+
+  // Release the local preview object URL on replace, remove, or unmount.
+  useEffect(() => {
+    if (!previewUrl) return undefined;
+    return () => URL.revokeObjectURL(previewUrl);
+  }, [previewUrl]);
+
+  const clearImage = () => {
+    setFile(null);
+    setPreviewUrl("");
+    setClientId("");
+    setError("");
+  };
+
+  const onFileChange = (event) => {
+    const picked = event.target.files?.[0];
+    event.target.value = ""; // allow re-selecting the same file
+    if (!picked) return;
+    if (!IMAGE_ALLOWED.has(picked.type)) {
+      setError("Only JPEG, PNG, or WebP images are allowed.");
+      return;
+    }
+    if (picked.size > IMAGE_MAX_BYTES) {
+      setError(IMAGE_SIZE_ERROR);
+      return;
+    }
+    setError("");
+    setClientId(newImageClientId());
+    setFile(picked);
+    setPreviewUrl(URL.createObjectURL(picked));
+  };
+
+  const submitText = async (event) => {
+    event.preventDefault();
+    const value = draft.trim();
+    if (!value || sending) return;
+    try {
+      await onSendText?.(value);
+      setDraft("");
+    } catch {
+      // The hook already surfaced the reason in the room's error line; keep the draft so
+      // the user does not have to retype their message.
+    }
+  };
+
+  const submitImage = async () => {
+    if (!file || uploading) return; // no duplicate submit
+    setUploading(true);
+    setError("");
+    try {
+      await onSendImage?.(file, clientId);
+      clearImage();
+    } catch (err) {
+      // Keep the selection so the user can retry without re-picking the file.
+      setError(
+        err?.status === 413 ? IMAGE_SIZE_ERROR : err?.message || "Could not send the image."
+      );
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const busy = sending || uploading;
+
+  return (
+    <div className="mx-auto mb-2 w-full max-w-3xl">
+      {file && (
+        <div className="mb-2 flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 p-2">
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src={previewUrl} alt="Selected image preview" className="h-14 w-14 rounded-lg object-cover" />
+          <span className="min-w-0 flex-1 truncate text-xs text-slate-600">Image ready to send</span>
+          <button
+            type="button"
+            onClick={submitImage}
+            disabled={busy}
+            className="flex min-h-9 items-center gap-1 rounded-lg bg-amber-500 px-3 text-xs font-semibold text-white hover:bg-amber-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 disabled:opacity-50"
+          >
+            {uploading && <LoaderCircle className="h-3.5 w-3.5 animate-spin" />}
+            Send image
+          </button>
+          <button
+            type="button"
+            onClick={clearImage}
+            disabled={uploading}
+            aria-label="Remove the selected image"
+            className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-white focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 disabled:opacity-40"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {error && (
+        <p className="mb-1 text-[11px] text-rose-600" role="alert">
+          {error}
+        </p>
+      )}
+
+      <form onSubmit={submitText} className="flex items-end gap-2">
+        <input
+          ref={fileRef}
+          type="file"
+          accept={IMAGE_ACCEPT}
+          onChange={onFileChange}
+          className="hidden"
+          aria-hidden="true"
+          tabIndex={-1}
+        />
+        <button
+          type="button"
+          onClick={() => fileRef.current?.click()}
+          disabled={busy}
+          aria-label="Attach an image to your message"
+          title="Attach an image"
+          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 disabled:opacity-40"
+        >
+          <ImageIcon className="h-5 w-5" />
+        </button>
+
+        <input
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+          placeholder="Type a message to the group…"
+          aria-label="Message text"
+          className="min-h-11 min-w-0 flex-1 rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+        />
+
+        <button
+          type="submit"
+          disabled={!draft.trim() || busy}
+          aria-label="Send message"
+          title="Send message"
+          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-amber-500 text-white hover:bg-amber-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 disabled:cursor-not-allowed disabled:bg-slate-300"
+        >
+          {sending ? <LoaderCircle className="h-5 w-5 animate-spin" /> : <Send className="h-5 w-5" />}
+        </button>
+      </form>
+
+      <p className="mt-1 text-center text-[10px] text-slate-400">
+        You hold the floor — your message is translated for every member.
+      </p>
+    </div>
+  );
 };
 
 const fmtTime = (value) => {
@@ -82,14 +254,25 @@ const GroupWindow = ({
   onRemoveHand,
   onClearHands,
   onSetTurnLimit,
+  onSendMessage,
+  onSendMessageImage,
+  onEditMessage,
+  onDeleteMessage,
+  sendingMessage = false,
+  deletingMessageId = "",
   isSystemAdmin,
   connectionStatus = "connected",
   recovered = 0,
 }) => {
   const [panel, setPanel] = useState(null); // null | "more" | "details" | "manage"
-  const [confirm, setConfirm] = useState(null); // { kind: "leave" } | { kind: "remove", userId, name }
+  const [confirm, setConfirm] = useState(null); // { kind: "leave" } | { kind: "remove", userId, name } | { kind: "delete", turnId }
   const [atBottom, setAtBottom] = useState(true);
   const [newUpdates, setNewUpdates] = useState(0);
+  // Inline text editor: one message at a time, keyed by turnId, with its own busy/error so
+  // a failed save keeps the user's words (the room's `error` line explains the failure).
+  const [editing, setEditing] = useState(null); // { turnId, text } | null
+  const [editBusy, setEditBusy] = useState(false);
+  const [editError, setEditError] = useState("");
   const scrollRef = useRef(null);
   const bottomRef = useRef(null);
 
@@ -155,6 +338,49 @@ const GroupWindow = ({
     bottomRef.current?.scrollIntoView({ block: "end" });
     setAtBottom(true);
     setNewUpdates(0);
+  };
+
+  // ---- inline text edit (TEXT messages only, and only my own - the server re-checks) ----
+  const startEdit = (turn) => {
+    setEditError("");
+    const original = turn.transcript?.originalText || "";
+    setEditing({ turnId: turn.turnId, text: original, original });
+  };
+
+  const cancelEdit = () => {
+    setEditing(null);
+    setEditError("");
+  };
+
+  const saveEdit = async () => {
+    if (!editing) return;
+    const next = String(editing.text || "").trim();
+    if (!next) {
+      setEditError("Message text is required.");
+      return;
+    }
+    // An unchanged draft is a no-op, not a request.
+    if (next === String(editing.original || "").trim()) {
+      cancelEdit();
+      return;
+    }
+    setEditBusy(true);
+    try {
+      await onEditMessage?.(editing.turnId, next);
+      setEditing(null);
+      setEditError("");
+    } catch (err) {
+      // Keep the draft on screen so a retry never loses the user's words.
+      setEditError(err?.message || "Could not edit the message.");
+    } finally {
+      setEditBusy(false);
+    }
+  };
+
+  const confirmDeleteMessage = (turnId) => {
+    // The request itself fires only after the user agrees; a rejection is swallowed here
+    // because the hook already reported it in the room's error line.
+    void Promise.resolve(onDeleteMessage?.(turnId)).catch(() => {});
   };
 
   if (!group) {
@@ -293,11 +519,26 @@ const GroupWindow = ({
       {/* Conversation */}
       <div ref={scrollRef} onScroll={onScroll} className="relative min-h-0 flex-1 overflow-y-auto px-3 py-4 sm:px-6">
         <div className="mx-auto flex max-w-3xl flex-col gap-3">
-          {turns.length === 0 && <p className="py-10 text-center text-sm text-slate-400">No speaking turns yet.</p>}
+          {turns.length === 0 && <p className="py-10 text-center text-sm text-slate-400">No messages yet.</p>}
           {turns.map((turn) => {
-            const view = readerText(turn, readingLanguage);
+            const isDeleted = isDeletedMessage(turn);
+            // A deleted turn has no content left to read; the placeholder replaces it.
+            const view = isDeleted
+              ? { text: "", showing: "source", stale: false }
+              : readerText(turn, readingLanguage);
             const who = members.find((m) => m.userId === turn.speakerId);
             const mine = turn.speakerId === currentUserId;
+            const kind = turn.kind || "voice";
+            const isText = kind === "text";
+            const isImage = kind === "image";
+            // Editing is TEXT ONLY and AUTHOR ONLY; deleting is allowed for the author and
+            // for a moderator. Both are re-checked on the server.
+            const canEdit = mine && isText && !isDeleted;
+            const canDelete = !isDeleted && (mine || isAdmin);
+            const isDeletingThis =
+              Boolean(deletingMessageId) && String(deletingMessageId) === String(turn.turnId);
+            const isEditingThis =
+              editing?.turnId != null && String(editing.turnId) === String(turn.turnId);
             return (
               <div key={turn._id || turn.turnId} className={`flex gap-2 ${mine ? "flex-row-reverse" : ""}`}>
                 <MemberAvatar name={who?.displayName || "?"} photoURL={who?.photoURL} size={28} />
@@ -309,17 +550,109 @@ const GroupWindow = ({
                   <div className="mb-1 flex flex-wrap items-center gap-2 text-[10px] text-slate-400">
                     <span className="font-semibold text-slate-600">{mine ? "You" : who?.displayName || "Member"}</span>
                     <span>{fmtTime(turn.updatedAt || turn.createdAt)}</span>
-                    <span
-                      className={`rounded px-1 font-semibold ${
-                        turn.state === "final" ? "bg-emerald-50 text-emerald-700" : "bg-rose-50 text-rose-600"
-                      }`}
-                    >
-                      {turn.state === "final" ? "Final" : "Live"}
-                    </span>
-                    {view.showing === "source" ? <span>• original</span> : null}
-                    {view.stale ? <span>• may be outdated</span> : null}
+                    {/* The state badge only means something for a SPOKEN turn: a typed
+                        message is final the moment it is posted. */}
+                    {kind === "voice" && (
+                      <span
+                        className={`rounded px-1 font-semibold ${
+                          turn.state === "final" ? "bg-emerald-50 text-emerald-700" : "bg-rose-50 text-rose-600"
+                        }`}
+                      >
+                        {turn.state === "final" ? "Final" : "Live"}
+                      </span>
+                    )}
+                    {isImage && (
+                      <span className="rounded bg-slate-100 px-1 font-semibold text-slate-600">Photo</span>
+                    )}
+                    {turn.editedAt ? <span className="italic">edited</span> : null}
+                    {!isDeleted && view.showing === "source" ? <span>• original</span> : null}
+                    {!isDeleted && view.stale ? <span>• may be outdated</span> : null}
                   </div>
-                  <p className="whitespace-pre-wrap break-words text-sm leading-6 text-slate-800">{view.text || "…"}</p>
+                  {isDeleted ? (
+                    <div className="flex items-center gap-2">
+                      <Ban className="h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
+                      <p className="text-sm italic text-slate-400">{DELETED_MESSAGE_PLACEHOLDER}</p>
+                    </div>
+                  ) : isEditingThis ? (
+                    <div className="min-w-[14rem]">
+                      <textarea
+                        value={editing.text}
+                        onChange={(event) =>
+                          setEditing((current) => (current ? { ...current, text: event.target.value } : current))
+                        }
+                        rows={3}
+                        autoFocus
+                        aria-label="Edit message"
+                        className="w-full resize-y rounded-lg border border-amber-300 bg-white px-2 py-1.5 text-sm text-slate-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                      />
+                      {editError && (
+                        <p className="mt-1 text-[11px] text-rose-600" role="alert">
+                          {editError}
+                        </p>
+                      )}
+                      <div className="mt-1.5 flex items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={cancelEdit}
+                          disabled={editBusy}
+                          aria-label="Cancel editing"
+                          className="flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 disabled:opacity-50"
+                        >
+                          <X className="h-3.5 w-3.5" /> Cancel
+                        </button>
+                        <button
+                          type="button"
+                          onClick={saveEdit}
+                          disabled={editBusy || !String(editing.text || "").trim()}
+                          className="flex items-center gap-1 rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 disabled:cursor-not-allowed disabled:opacity-60"
+                        >
+                          {editBusy && <LoaderCircle className="h-3.5 w-3.5 animate-spin" />}
+                          Save
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      {isImage && <MessageImage message={turn} />}
+                      {!isImage && (
+                        <p className="whitespace-pre-wrap break-words text-sm leading-6 text-slate-800">
+                          {view.text || "…"}
+                        </p>
+                      )}
+                    </>
+                  )}
+
+                  {(canEdit || canDelete) && !isEditingThis && (
+                    <div className="mt-1 flex items-center justify-end gap-1 text-[10px] text-slate-400">
+                      {canEdit && (
+                        <button
+                          type="button"
+                          onClick={() => startEdit(turn)}
+                          aria-label="Edit message"
+                          title="Edit message"
+                          className="rounded p-0.5 opacity-70 transition hover:opacity-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                      {canDelete && (
+                        <button
+                          type="button"
+                          onClick={() => setConfirm({ kind: "delete", turnId: turn.turnId })}
+                          disabled={isDeletingThis}
+                          aria-label="Delete message"
+                          title="Delete message"
+                          className="rounded p-0.5 opacity-70 transition hover:opacity-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-300 disabled:cursor-not-allowed disabled:opacity-40"
+                        >
+                          {isDeletingThis ? (
+                            <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Trash2 className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
             );
@@ -340,6 +673,15 @@ const GroupWindow = ({
 
       {/* Meet-style bottom bar */}
       <footer className="border-t border-slate-200 bg-white px-3 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:px-6">
+        {/* The composer appears ONLY for the member who holds the floor: posting is the
+            same privilege as speaking, and the server enforces it again on every write. */}
+        {iHoldFloor && (
+          <GroupComposer
+            sending={sendingMessage}
+            onSendText={onSendMessage}
+            onSendImage={onSendMessageImage}
+          />
+        )}
         {!speakerId && (myHand || hands.length > 0) && (
           <p className="mx-auto mb-2 max-w-3xl text-center text-[11px] text-slate-500">
             {myHand ? "Your hand is raised — waiting for the floor." : `${hands.length} member(s) waiting to speak.`}
@@ -643,6 +985,8 @@ const GroupWindow = ({
         <p className="text-sm text-slate-700">
           {confirm?.kind === "remove"
             ? `Remove ${confirm?.name} from this group?`
+            : confirm?.kind === "delete"
+            ? `Delete this message? Everyone will see "${DELETED_MESSAGE_PLACEHOLDER}" in its place. This cannot be undone.`
             : "Leave this group? You can request to join again later."}
         </p>
         <div className="mt-4 flex gap-2">
@@ -658,12 +1002,13 @@ const GroupWindow = ({
             disabled={busy}
             onClick={() => {
               if (confirm?.kind === "remove") onRemove(confirm.userId);
+              else if (confirm?.kind === "delete") confirmDeleteMessage(confirm.turnId);
               else onLeave();
               setConfirm(null);
             }}
             className="min-h-11 flex-1 rounded-xl bg-rose-600 px-3 text-sm font-semibold text-white hover:bg-rose-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-300 disabled:opacity-50"
           >
-            {confirm?.kind === "remove" ? "Remove" : "Leave"}
+            {confirm?.kind === "remove" ? "Remove" : confirm?.kind === "delete" ? "Delete" : "Leave"}
           </button>
         </div>
       </Drawer>

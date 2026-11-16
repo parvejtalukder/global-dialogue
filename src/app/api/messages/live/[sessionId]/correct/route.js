@@ -12,7 +12,15 @@ export const runtime = "nodejs";
 export const maxDuration = 60;
 
 const svc = () => createLiveService({ getDB, translateText, streamTranslate: translateTextStream, getIO });
-const STATUS = { forbidden: 403, not_found: 404, stale: 409, not_correctable: 409 };
+const STATUS = {
+  forbidden: 403,
+  not_found: 404,
+  stale: 409,
+  not_correctable: 409,
+  // Unusable transcript on a correctable record (see readTranscript in
+  // src/lib/server/live.js): an explicit server-side invariant failure, never a TypeError.
+  invalid_state: 500,
+};
 
 export async function POST(request, { params }) {
   try {

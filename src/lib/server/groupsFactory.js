@@ -11,6 +11,7 @@ import { translateText } from "./translate.js";
 import { getIO } from "./socket.js";
 import { createGroupService } from "./groups.js";
 import { makeTranslationRunner } from "./translationPath.js";
+import { uploadMessageImage, destroyMessageImage } from "./message-image.js";
 
 const runTranslation = makeTranslationRunner({ translateText });
 
@@ -20,5 +21,9 @@ export const groupService = () =>
     translateText,
     getIO,
     runTranslation,
+    // Group images reuse the DM uploader/destroyer so both products share ONE
+    // validation + Cloudinary contract (`kki/messages`, metadata stripped).
+    uploadImage: uploadMessageImage,
+    destroyImage: destroyMessageImage,
   });
 

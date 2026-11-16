@@ -4,7 +4,7 @@ import useAuth from "@/hooks/useAuth";
 import useChatSocket from "@/hooks/useChatSocket";
 import apiFetch from "@/utils/apiFetch";
 import { applyLiveDelta, applyLiveMessage } from "@/lib/client/liveReducer";
-import { uniqueMessages, mergeMessages, applyMessageDeleted } from "@/lib/client/messages";
+import { uniqueMessages, mergeMessages, applyMessageDeleted, applyMessageEdited } from "@/lib/client/messages";
 import { getId, getPreview } from "@/utils/chatHelpers";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -33,6 +33,9 @@ const useChat = () => {
     // the request itself fires only after the user agrees).
     const [deletingMessageId, setDeletingMessageId] = useState("");
     const [pendingDelete, setPendingDelete] = useState(null);
+    // Text edit: the id whose PATCH is in flight (so the bubble can show a spinner and
+    // refuse a second submit) - the edit draft itself lives in the bubble.
+    const [savingEditId, setSavingEditId] = useState("");
     const bottomRef = useRef(null);
     const requestIdRef = useRef(0);
     const activeChatIdRef = useRef("");
@@ -223,6 +226,18 @@ const useChat = () => {
         });
       };
 
+      // TEXT EDIT fan-out. Like the delete echo it is NOT scoped to the open conversation:
+      // the reducer only touches ids already on screen, so a foreign id cannot contaminate
+      // anything, while the sidebar preview must be refreshed for BOTH sides (the sender
+      // edited their own words; the receiver reads the new translation).
+      const handleMessageEdited = (message) => {
+        if (!message?._id) return;
+        setMessages((previous) => applyMessageEdited(previous, message));
+        loadConversations().catch((error) => {
+          console.error("Conversation refresh failed:", error);
+        });
+      };
+
       // BOUNDED missed-update recovery: (updatedAt, id) cursor + pagination, so a
       // page boundary cannot lose an update. Participant-only endpoint, capped.
       const handleConnect = async () => {
@@ -269,6 +284,7 @@ const useChat = () => {
       socket.on("liveMessage", handleLiveMessage);
       socket.on("liveTranslationDelta", handleLiveDelta);
       socket.on("message_deleted", handleMessageDeleted);
+      socket.on("messageEdited", handleMessageEdited);
       socket.on("connect", handleConnect);
       socket.on("disconnect", handleDisconnect);
       socket.on("connect_error", handleConnectError);
@@ -280,6 +296,7 @@ const useChat = () => {
         socket.off("liveMessage", handleLiveMessage);
         socket.off("liveTranslationDelta", handleLiveDelta);
         socket.off("message_deleted", handleMessageDeleted);
+        socket.off("messageEdited", handleMessageEdited);
         socket.off("connect", handleConnect);
         socket.off("disconnect", handleDisconnect);
         socket.off("connect_error", handleConnectError);
@@ -519,10 +536,49 @@ const useChat = () => {
         [loadConversations]
     );
 
+    // ---- TEXT EDIT ---------------------------------------------------------------
+    // Sender-only (the server re-checks) and text-only. The apply is NOT optimistic: the
+    // PATCH response IS the authoritative edited shape, and the `messageEdited` echo
+    // usually lands first anyway, which is why the local apply is idempotent. The promise
+    // REJECTS on failure so an inline editor can keep the user's draft instead of silently
+    // discarding it.
+    const editMessage = useCallback(
+        async (message, newText) => {
+        const id = String(message?._id ?? "");
+        const text = String(newText ?? "").trim();
+        if (!id || !text || message?.isDeleted === true) return null;
+
+        setSavingEditId(id);
+        setError("");
+
+        try {
+            const data = await apiFetch(`/messages/${encodeURIComponent(id)}`, {
+                method: "PATCH",
+                body: JSON.stringify({ text }),
+            });
+
+            setMessages((previous) => applyMessageEdited(previous, data?.data));
+
+            // The sidebar preview carries the original words too, so it is re-read - the
+            // same recovery every other write path in this hook relies on.
+            void loadConversations().catch((error) => {
+                console.error("Conversation refresh failed:", error);
+            });
+
+            return data?.data ?? null;
+        } catch (err) {
+            setError(err.message || "Could not edit the message.");
+            throw err;
+        } finally {
+            setSavingEditId("");
+        }
+        },
+        [loadConversations]
+    );
+
     const confirmDeleteMessage = useCallback(async () => {
         const message = pendingDelete;
         if (!message) return;
-
         // The dialog stays OPEN while the request is in flight (its Delete button shows the
         // spinner) and closes once the outcome is known: success or failure, the user is
         // returned to the conversation - a failure surfaces in the error banner, not as a
@@ -612,6 +668,10 @@ const useChat = () => {
         confirmDeleteMessage,
         pendingDelete,
         deletingMessageId,
+
+        // Text edit (sender-only, text-only): PATCH /messages/<messageId>.
+        editMessage,
+        savingEditId,
 
         error,
         dismissError,

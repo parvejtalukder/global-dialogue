@@ -4,7 +4,7 @@ import { getDB } from "@/lib/server/db";
 import { ApiError, handleApiError, json } from "@/lib/server/http";
 import { getIO, describeDelivery } from "@/lib/server/socket";
 import { startTrace } from "@/lib/server/trace";
-import { translateText } from "@/lib/server/translate";
+import { translateAndPatchMessage } from "@/lib/server/messageTranslation";
 import { requestTranslation } from "@/lib/queue/executor";
 import {
   checkRequestLimit,
@@ -13,95 +13,6 @@ import {
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
-
-const translateAndPatchMessage = async ({
-  messageId,
-  text,
-  senderId,
-  receiverLanguage,
-  receiverId,
-  senderLanguage,
-  traceId,
-}) => {
-  const t = startTrace("msg.translate", traceId);
-  try {
-    t.mark("provider_start");
-    const translatedText = await translateText(
-      text,
-      senderLanguage,
-      receiverLanguage
-    );
-    t.mark("provider_done");
-
-    const messages = (await getDB()).collection("messages");
-
-    const result = await messages.updateOne(
-      {
-        _id: messageId,
-        // A soft-deleted message is never written to again (see translation-apply.js).
-        isDeleted: { $ne: true },
-        "textMessage.translationStatus": "pending",
-      },
-      {
-        $set: {
-          "textMessage.translatedText": translatedText,
-          "textMessage.translationStatus": "done",
-          updatedAt: new Date(),
-        },
-      }
-    );
-
-    t.mark("db_update");
-
-    if (result.matchedCount === 0) {
-      t.end();
-      return;
-    }
-
-    getIO()
-      ?.to([`user:${receiverId}`, `user:${senderId}`])
-      .emit("messageTranslated", {
-        _id: messageId.toString(),
-        translatedText,
-      });
-    t.mark("emit_translated");
-    t.end();
-  } catch (error) {
-    console.error("Background translation failed:", error.message);
-
-    try {
-      const messages = (await getDB()).collection("messages");
-
-      const result = await messages.updateOne(
-        {
-          _id: messageId,
-          // Same hard stop as the success path: never resurrect cleared text.
-          isDeleted: { $ne: true },
-          "textMessage.translationStatus": "pending",
-        },
-        {
-          $set: {
-            "textMessage.translationStatus": "failed",
-            updatedAt: new Date(),
-          },
-        }
-      );
-
-      if (result.matchedCount === 0) return;
-
-      getIO()
-        ?.to([`user:${receiverId}`, `user:${senderId}`])
-        .emit("messageTranslationFailed", {
-          _id: messageId.toString(),
-        });
-    } catch (innerError) {
-      console.error(
-        "Failed to update translation status",
-        innerError.message
-      );
-    }
-  }
-};
 
 export async function POST(request, { params }) {
   const t = startTrace("msg.send");

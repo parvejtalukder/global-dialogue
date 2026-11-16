@@ -19,6 +19,9 @@ const STATUS = {
   not_found: 404,
   retry_exhausted: 429,
   not_retryable: 409,
+  // Unusable transcript on an otherwise retryable record (see readTranscript in
+  // src/lib/server/live.js): an explicit server-side invariant failure, never a TypeError.
+  invalid_state: 500,
 };
 
 export async function POST(request, { params }) {

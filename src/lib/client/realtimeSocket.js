@@ -27,10 +27,78 @@ export const buildRealtimeUrl = ({ origin, path }, token, location) => {
   return url.toString();
 };
 
+// A Socket.IO-compatible surface with NO underlying transport. It is returned when the
+// runtime cannot create a raw WebSocket at all (no implementation available, or a
+// constructor that throws SYNCHRONOUSLY - an unsupported scheme, a blocked/mocked
+// implementation), so an unsupported environment degrades to an OFFLINE connection instead
+// of an uncaught TypeError during client initialization. The failure travels through the
+// SAME event channel a real socket uses (`connect_error`), so the existing hooks,
+// diagnostics and connection indicator treat it as "offline" without knowing about this case.
+export const createUnavailableSocket = ({ reason = "websocket_unavailable" } = {}) => {
+  const handlers = new Map();
+  const fire = (event, payload) => {
+    for (const handler of handlers.get(event) || []) {
+      try {
+        handler(payload);
+      } catch {
+        // a bad handler must not break the transport
+      }
+    }
+  };
+  const api = {
+    on: (event, handler) => {
+      if (!handlers.has(event)) handlers.set(event, new Set());
+      handlers.get(event).add(handler);
+      return api;
+    },
+    off: (event, handler) => {
+      handlers.get(event)?.delete(handler);
+      return api;
+    },
+    // There is no transport to send through: emitting is a no-op, never a throw.
+    emit: () => {},
+    connect: () => {},
+    disconnect: () => {},
+    connected: false,
+    ws: null,
+    // Explicit, so a caller (or a test) can tell a degraded socket from a live one.
+    unavailable: true,
+    unavailableReason: reason,
+  };
+  // ONE sanitized line: never the URL (it carries the ID token) or any credential.
+  console.warn(
+    "[realtime] Raw WebSocket transport unavailable (" + reason + "); staying offline."
+  );
+  // Deferred by a microtask so handlers registered right AFTER creation still receive the
+  // failure - exactly like a real socket's asynchronous onerror.
+  const defer =
+    typeof queueMicrotask === "function" ? queueMicrotask : (task) => Promise.resolve().then(task);
+  defer(() => fire("connect_error", { code: reason }));
+  return api;
+};
+
+// The WebSocket implementation to construct from. An INJECTED implementation is validated
+// exactly like the ambient one: `{}`, a string or an unbound mock would still throw
+// "… is not a constructor" from `new`, and SSR/Node has no `window` at all.
+const resolveWebSocketImpl = (WebSocketImpl) => {
+  const ambient = typeof window !== "undefined" ? window.WebSocket : undefined;
+  for (const candidate of [WebSocketImpl, ambient]) {
+    if (typeof candidate === "function") return candidate;
+  }
+  return null;
+};
+
 // A minimal, Socket.IO-compatible surface over a raw WebSocket.
-export const createWsSocket = ({ url, WebSocketImpl }) => {
-  const WS = WebSocketImpl || (typeof window !== "undefined" ? window.WebSocket : undefined);
-  const ws = new WS(url);
+export const createWsSocket = ({ url, WebSocketImpl } = {}) => {
+  const WS = resolveWebSocketImpl(WebSocketImpl);
+  if (!WS) return createUnavailableSocket({ reason: "websocket_unavailable" });
+  let ws;
+  try {
+    ws = new WS(url);
+  } catch {
+    // A synchronous constructor throw is a controlled degradation, not an uncaught error.
+    return createUnavailableSocket({ reason: "websocket_construction_failed" });
+  }
   const handlers = new Map();
   const fire = (event, payload) => {
     for (const handler of handlers.get(event) || []) {

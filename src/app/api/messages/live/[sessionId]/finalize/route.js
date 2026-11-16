@@ -28,6 +28,10 @@ const STATUS = {
   interrupted: 409,
   forbidden: 403,
   not_found: 404,
+  // The record exists but its transcript is unusable (see readTranscript in
+  // src/lib/server/live.js). Reported as an explicit server-side invariant failure -
+  // never as an unhandled TypeError - and the session stays recoverable by Retry.
+  invalid_state: 500,
 };
 
 export async function POST(request, { params }) {
