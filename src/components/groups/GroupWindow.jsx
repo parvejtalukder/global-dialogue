@@ -10,6 +10,7 @@ import {
   Mic,
   MicOff,
   MoveRight,
+  MessageSquare,
   Pencil,
   Send,
   Settings,
@@ -18,9 +19,12 @@ import {
   Trash2,
   UserMinus,
   Users,
+  Video,
   X,
 } from "lucide-react";
+
 import Drawer from "./Drawer";
+import MeetingPanel from "./MeetingPanel";
 import MessageImage from "@/components/chat/MessageImage";
 import { readerText } from "@/lib/client/groupReducer";
 import { DELETED_MESSAGE_PLACEHOLDER, isDeletedMessage } from "@/lib/shared/messages";
@@ -263,6 +267,8 @@ const GroupWindow = ({
   isSystemAdmin,
   connectionStatus = "connected",
   recovered = 0,
+  // Reported upward so the chat page can retire the leftmost list while the meeting is open.
+  onMeetingOpenChange,
 }) => {
   const [panel, setPanel] = useState(null); // null | "more" | "details" | "manage"
   const [confirm, setConfirm] = useState(null); // { kind: "leave" } | { kind: "remove", userId, name } | { kind: "delete", turnId }
@@ -273,6 +279,15 @@ const GroupWindow = ({
   const [editing, setEditing] = useState(null); // { turnId, text } | null
   const [editBusy, setEditBusy] = useState(false);
   const [editError, setEditError] = useState("");
+  // Video meeting panel. Rendered ONLY for the default group (group.meetingEnabled) - the
+  // server refuses meeting operations for every other group, so the control is hidden
+  // rather than shown-but-broken.
+  const [meetingOpen, setMeetingOpen] = useState(false);
+  // True while the user is CONNECTED to the meeting. The meeting then owns the microphone,
+  // so the chat footer retires its own Start/Stop speaking button (one unified mic).
+  const [meetingConnected, setMeetingConnected] = useState(false);
+  // MOBILE ONLY: phones get ONE view at a time (stage or chat), never a cramped split.
+  const [mobileTab, setMobileTab] = useState("meeting");
   const scrollRef = useRef(null);
   const bottomRef = useRef(null);
 
@@ -383,6 +398,11 @@ const GroupWindow = ({
     void Promise.resolve(onDeleteMessage?.(turnId)).catch(() => {});
   };
 
+  // Meetings exist ONLY in the default Global Dialogue group. `showMeeting` is DERIVED, so
+  // no effect has to reset state: switching to a non-default room simply unmounts the panel
+  // (whose unmount cleanup disconnects the SFU room).
+  const meetingEnabled = Boolean(group?.meetingEnabled);
+
   if (!group) {
     return (
       <section className="flex min-w-0 flex-1 flex-col items-center justify-center bg-slate-50">
@@ -394,10 +414,105 @@ const GroupWindow = ({
 
   const isMember = Boolean(group.membership) || isAdmin;
   const iHoldFloor = speakerId === currentUserId;
+  // SPEAKING ALIGNMENT: the floor holder speaks; a moderator (group or system admin) is
+  // always permitted. Everyone else joins muted but can watch and hear.
+  const canSpeakInMeeting = iHoldFloor || isAdmin;
+  const showMeeting = meetingEnabled && meetingOpen;
+  // While the call is connected, the meeting panel's unified mic is the ONLY mic.
+  const unifiedMicActive = showMeeting && meetingConnected;
+  // Opening/closing the meeting also tells the chat page whether the leftmost list may return,
+  // and always resets the mobile view to the stage.
+  const openMeeting = () => {
+    setMeetingOpen(true);
+    setMobileTab("meeting");
+    onMeetingOpenChange?.(true);
+  };
+  // Closing the panel leaves the call, which must ALSO end the transcription turn cleanly.
+  const closeMeeting = () => {
+    setMeetingOpen(false);
+    setMeetingConnected(false);
+    onMeetingOpenChange?.(false);
+    if (meetingConnected) void onStop?.();
+  };
   const others = members.filter((m) => m.userId !== currentUserId);
 
   return (
-    <section className="flex h-dvh min-h-0 min-w-0 flex-1 flex-col bg-slate-50 md:h-full md:max-h-full">
+    <section className="flex h-dvh min-h-0 min-w-0 flex-1 flex-col bg-slate-50 md:h-full md:max-h-full lg:flex-row">
+      {/* MOBILE VIEW SWITCH — phones get ONE clean view at a time (stage OR chat), never a
+          cramped split. Hidden from `lg` up, where both are visible side by side. */}
+      {showMeeting && (
+        <div className="flex shrink-0 items-center gap-1.5 border-b border-slate-200 bg-white px-2 py-1.5 lg:hidden">
+          <button
+            type="button"
+            onClick={() => setMobileTab("meeting")}
+            aria-pressed={mobileTab === "meeting"}
+            className={`flex min-h-10 items-center gap-1.5 rounded-lg px-3 text-xs font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+              mobileTab === "meeting" ? "bg-amber-100 text-amber-800" : "text-slate-600 hover:bg-slate-100"
+            }`}
+          >
+            <Video className="h-4 w-4" /> Meeting
+          </button>
+          <button
+            type="button"
+            onClick={() => setMobileTab("chat")}
+            aria-pressed={mobileTab === "chat"}
+            className={`flex min-h-10 items-center gap-1.5 rounded-lg px-3 text-xs font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+              mobileTab === "chat" ? "bg-amber-100 text-amber-800" : "text-slate-600 hover:bg-slate-100"
+            }`}
+          >
+            <MessageSquare className="h-4 w-4" /> Chat
+          </button>
+          <button
+            type="button"
+            onClick={closeMeeting}
+            aria-label="Close the video meeting"
+            className="ml-auto flex h-10 w-10 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {/* STAGE — the main/left area from `lg` up, the "Meeting" view on phones. It stays
+          MOUNTED while the mobile tab switches to chat, so the SFU session is never torn down
+          by a tab change (only closing/leaving ends the call). */}
+      {showMeeting && (
+        <div
+          className={`order-1 min-h-0 min-w-0 flex-1 flex-col bg-white lg:flex ${
+            mobileTab === "meeting" ? "flex" : "hidden"
+          }`}
+        >
+          <MeetingPanel
+            groupId={group._id}
+            groupName={group.name}
+            members={members}
+            floorSpeakerId={speakerId}
+            currentUserId={currentUserId}
+            isAdmin={isAdmin}
+            canSpeak={canSpeakInMeeting}
+            speaking={speaking}
+            onStart={onStart}
+            onStop={onStop}
+            turns={turns}
+            readerLanguage={readingLanguage}
+            onMeetingConnectedChange={setMeetingConnected}
+            onClose={closeMeeting}
+          />
+        </div>
+      )}
+
+      {/* CHAT — the Meet-style right rail from `lg` up (w-80 / xl:w-96 / 2xl:420px), the
+          "Chat" view on phones, and the full width when no meeting is open. This is the SAME
+          subtree in every mode: one scroll container, one composer, no duplication. */}
+      <div
+        className={`order-2 min-h-0 min-w-0 flex-col bg-slate-50 lg:flex ${
+          showMeeting && mobileTab !== "chat" ? "hidden" : "flex"
+        } ${
+          showMeeting
+            ? "flex-1 lg:w-80 lg:flex-none lg:border-l lg:border-slate-200 xl:w-96 2xl:w-[420px]"
+            : "flex-1"
+        }`}
+      >
       <header className="flex items-center gap-1.5 border-b border-slate-200 bg-white px-1.5 py-1.5 sm:px-4 sm:py-2">
         <button
           type="button"
@@ -441,6 +556,25 @@ const GroupWindow = ({
           >
             {connectionStatus === "connected" ? `Recovered ${recovered}` : connectionLabel(connectionStatus)}
           </span>
+        )}
+        {/* VIDEO MEETING — only the default Global Dialogue group has meetings
+            (`group.meetingEnabled`, derived server-side from the canonical default). */}
+        {meetingEnabled && (
+          <button
+            type="button"
+            onClick={() => (meetingOpen ? closeMeeting() : openMeeting())}
+            aria-pressed={meetingOpen}
+            aria-label={meetingOpen ? "Close video meeting" : "Open video meeting"}
+            title="Video meeting"
+            className={`relative flex h-11 w-11 items-center justify-center rounded-xl focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+              meetingOpen ? "bg-amber-100 text-amber-700" : "text-slate-600 hover:bg-slate-100"
+            }`}
+          >
+            <Video className="h-5 w-5" />
+            {meetingOpen && (
+              <span className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-emerald-500" />
+            )}
+          </button>
         )}
         <button
           type="button"
@@ -708,7 +842,7 @@ const GroupWindow = ({
             </button>
           )}
 
-          {iHoldFloor && !speaking && (
+          {iHoldFloor && !speaking && !unifiedMicActive && (
             <button
               type="button"
               disabled={busy || speakerStatus === "finalizing"}
@@ -718,7 +852,7 @@ const GroupWindow = ({
               <Mic className="h-5 w-5" /> Start speaking
             </button>
           )}
-          {speaking && (
+          {speaking && !unifiedMicActive && (
             <button
               type="button"
               onClick={onStop}
@@ -726,6 +860,11 @@ const GroupWindow = ({
             >
               <Square className="h-5 w-5" /> Stop
             </button>
+          )}
+          {unifiedMicActive && (
+            <span className="hidden px-2 text-[11px] text-slate-400 sm:inline">
+              Microphone is in the meeting controls
+            </span>
           )}
           {!iHoldFloor && !speaking && (
             <span className="hidden px-2 text-[11px] text-slate-400 sm:inline">
@@ -743,6 +882,7 @@ const GroupWindow = ({
           </button>
         </div>
       </footer>
+      </div>
 
 
       {/* Details drawer: participants + rules */}

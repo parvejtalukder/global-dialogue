@@ -5,6 +5,20 @@ import {
 } from "./translationOutput.js";
 import { freeTranslate, isFreeFallbackEnabled, shouldUseFreeFallback } from "./freeTranslate.js";
 import { AZURE_TIMEOUT_MS, azureTranslate } from "./azureTranslate.js";
+import { sameLanguage } from "./translateCodes.js";
+
+// Failures an operator must SEE (they describe configuration or the provider's own answer), as
+// opposed to a caller-contract bug. Rendered as CODES/STATUSES only - never the transcript, never
+// the key, never the provider's message text.
+const REPORTED_FAILURE_CODES = new Set([
+  "translate_no_key",
+  "translate_unauthorized",
+  "translate_forbidden",
+  "translate_bad_request",
+  "translate_endpoint_not_found",
+  "provider_gate_unavailable",
+  "provider_paused",
+]);
 
 // The PRIMARY provider (Microsoft Azure Translator). It stays in charge of its own error
 // classification: every failure below reaches callers with the same code the previous provider
@@ -41,7 +55,12 @@ const translateWithProvider = async (
   const source = sourceLanguage?.trim() || "auto-detect";
   const target = targetLanguage.trim();
 
-  if (source.toLowerCase() === target.toLowerCase()) {
+  // SAME-LANGUAGE SHORT-CIRCUIT. This compares language IDENTITY (`en` == `en-US`, but
+  // `zh-Hans` != `zh-Hant`), not the raw strings. Asking the provider to "translate" a
+  // transcript into the language it is already in can only echo it back, and an unchanged echo
+  // is rejected by the output contract - which used to store a FAILED translation for any
+  // reader whose tag was a regional variant of the speaker's (silently showing the original).
+  if (sameLanguage(source, target)) {
     return text.trim();
   }
 
@@ -85,6 +104,21 @@ const translateWithProvider = async (
   } catch (error) {
     if (error && error.name === "AbortError") {
       throw fail("provider_timeout", "Translation request timed out.");
+    }
+
+    // SAFE, non-secret diagnostics for a provider/config rejection: the code, the HTTP status,
+    // Azure's own numeric error code and (for a 401 with no region) the `missing_region` hint.
+    // This is what makes "Azure rejected the request" visible instead of a generic failure.
+    if (error && (REPORTED_FAILURE_CODES.has(error.code) || Number.isFinite(error.status))) {
+      console.error("Translation provider failed:", {
+        code: error.code || "provider_error",
+        status: Number.isFinite(error.status) ? error.status : undefined,
+        providerCode: error.providerCode || undefined,
+        hint: error.hint || undefined,
+        mode: options.mode || "final",
+        source: source || "auto-detect",
+        target,
+      });
     }
 
     throw error;

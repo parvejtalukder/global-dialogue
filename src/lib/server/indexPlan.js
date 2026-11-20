@@ -5,6 +5,16 @@
 // Run the preflight (scripts/verify-indexes.mjs) against a real DB before
 // relying on duplicate prevention; create indexes in a maintenance window only.
 export const GROUP_INDEX_PLAN = [
+  // Exactly ONE group may be flagged as the default (meeting-enabled) group. A unique
+  // PARTIAL index enforces that in the database itself, so a duplicate `isDefault: true`
+  // write fails instead of silently creating a second meeting room.
+  {
+    collection: "groups",
+    key: { isDefault: 1 },
+    options: { unique: true, partialFilterExpression: { isDefault: true }, name: "uniq_default_group" },
+  },
+  // One LIVE meeting record per group (see lib/server/meeting.js).
+  { collection: "group_meetings", key: { groupId: 1, status: 1 }, options: { name: "meeting_by_group_status" } },
   { collection: "group_members", key: { groupId: 1, userId: 1 }, options: { unique: true, name: "uniq_group_member" } },
   { collection: "group_members", key: { userId: 1, status: 1 }, options: { name: "member_by_user" } },
   { collection: "group_join_requests", key: { groupId: 1, userId: 1 }, options: { unique: true, name: "uniq_group_request" } },

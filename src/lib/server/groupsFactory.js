@@ -25,5 +25,11 @@ export const groupService = () =>
     // validation + Cloudinary contract (`kki/messages`, metadata stripped).
     uploadImage: uploadMessageImage,
     destroyImage: destroyMessageImage,
+    // Media plane eviction. Imported LAZILY: meetingFactory statically imports this module
+    // (for the shared membership guards), so a static import here would be a cycle.
+    revokeMeetingParticipant: async ({ groupId, userId }) => {
+      const { meetingService } = await import("./meetingFactory.js");
+      return meetingService().revokeParticipant({ groupId, userId });
+    },
   });
 

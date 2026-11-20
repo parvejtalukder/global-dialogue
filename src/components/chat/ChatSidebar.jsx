@@ -16,6 +16,9 @@ import Link from "next/link";
 const ChatSidebar = ({
   mobileChatOpen,
   listHidden,
+  // TRUE while the video meeting occupies the workspace: the leftmost list steps aside so the
+  // stage + chat rail get the full screen (restored automatically when the meeting closes).
+  meetingActive = false,
   activeTab,
   onTabChange,
   conversationsCount,
@@ -39,6 +42,10 @@ const ChatSidebar = ({
   groupsRequestingIds,
   groupsRequestError,
 }) => {
+  // Meet-style focus: the meeting owns the screen, so the list is not rendered at all (no
+  // hidden-but-mounted list competing for space or scroll position).
+  if (meetingActive) return null;
+
   const tabClass = (tab) =>
     `flex items-center justify-center gap-2 rounded-lg px-2 py-2.5 text-sm font-semibold transition ${
       activeTab === tab

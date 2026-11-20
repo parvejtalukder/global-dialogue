@@ -15,6 +15,16 @@ import {
   privilegeRank,
   canActAsGroupAdmin,
 } from "./roles.js";
+import {
+  isCanonicalDefaultName,
+  resolveDefaultGroup,
+  resolveDefaultGroupId,
+} from "./defaultGroup.js";
+import {
+  notDowngradeFromFinalFilter,
+  translationCommitFilter,
+  translationFailureFilter,
+} from "./translationGuard.js";
 
 export const FLOOR = { IDLE: "idle", GRANTED: "granted", RECORDING: "recording", ENDED: "ended" };
 export const TURN_STATE = { RECORDING: "recording", FINALIZING: "finalizing", FINAL: "final", FAILED: "failed" };
@@ -64,7 +74,14 @@ const toTurnId = (value) => {
   return Number.isFinite(num) ? num : value;
 };
 
-export const publicGroup = (group, { membership = null, joinRequest = null } = {}) => ({
+// `isDefaultGroup` is SUPPLIED by the caller (resolved once per request against the
+// database) rather than inferred from a field on the document: the UI must never advertise
+// a meeting for a group the meeting service would reject. `meetingEnabled` is the
+// UI-facing alias the client checks before rendering any meeting control.
+export const publicGroup = (
+  group,
+  { membership = null, joinRequest = null, isDefaultGroup = false } = {}
+) => ({
   _id: String(group._id),
   name: group.name,
   description: group.description || "",
@@ -72,6 +89,8 @@ export const publicGroup = (group, { membership = null, joinRequest = null } = {
   imageUrl: group.imageUrl || null,
   memberCount: group.memberCount || 0,
   turnLimitMs: Number(group.turnLimitMs) || 0,
+  isDefault: Boolean(isDefaultGroup),
+  meetingEnabled: Boolean(isDefaultGroup),
   membership: membership && membership.status === "active" ? membership.role : null,
   joinRequestStatus: joinRequest ? joinRequest.status : null,
   createdAt: group.createdAt,
@@ -152,6 +171,8 @@ export const createGroupService = ({
   // message lifecycle stays unit-testable without Cloudinary. Wired in groupsFactory.js.
   uploadImage = null,
   destroyImage = null,
+  // Best-effort SFU eviction when a member is removed or leaves (meetingFactory).
+  revokeMeetingParticipant = null,
   now = () => new Date(),
 }) => {
   const col = async (name) => (await getDB()).collection(name);
@@ -266,6 +287,11 @@ export const createGroupService = ({
     const groups = await col("groups");
     const members = await col("group_members");
     const ts = now();
+    // A group becomes the DEFAULT (meeting-enabled) group only when NO default exists yet
+    // and its name is canonical - first-wins, so a duplicate can never take the meetings
+    // over. A unique partial index on `isDefault` enforces the same rule in the database.
+    const existingDefault = await resolveDefaultGroup(await getDB());
+    const isDefaultGroup = !existingDefault && isCanonicalDefaultName(cleanName);
     const doc = {
       name: cleanName,
       description: cleanDesc,
@@ -274,6 +300,7 @@ export const createGroupService = ({
       createdBy: actor._id,
       memberCount: 1,
       turnLimitMs: TURN_LIMIT_OFF,
+      isDefault: isDefaultGroup,
       floor: { turnId: null, speakerId: null, state: FLOOR.IDLE, grantedBy: null, grantedAt: null, sessionId: null },
       createdAt: ts,
       updatedAt: ts,
@@ -289,13 +316,15 @@ export const createGroupService = ({
     });
     return publicGroup(
       { ...doc, _id: res.insertedId },
-      { membership: { status: "active", role: MEMBER_ROLE.GROUP_ADMIN } }
+      { membership: { status: "active", role: MEMBER_ROLE.GROUP_ADMIN }, isDefaultGroup }
     );
   }
 
   async function updateGroup({ actor, groupId, patch = {} }) {
     requireSystemAdmin(actor);
     const groups = await col("groups");
+    // `isDefault` is NEVER writable through the API: the meeting group is chosen by the
+    // canonical resolver (and the unique partial index), not by a PATCH body.
     const set = { updatedAt: now() };
     if (typeof patch.name === "string" && patch.name.trim()) set.name = patch.name.trim().slice(0, MAX_NAME);
     if (typeof patch.description === "string") set.description = patch.description.trim().slice(0, MAX_DESC);
@@ -303,7 +332,10 @@ export const createGroupService = ({
     if (typeof patch.imageUrl === "string") set.imageUrl = patch.imageUrl;
     const updated = await groups.findOneAndUpdate({ _id: oid(groupId) }, { $set: set }, { returnDocument: "after" });
     if (!updated) throw new ApiError(404, "Group not found.");
-    return publicGroup(updated);
+    const defaultGroupId = await resolveDefaultGroupId(await getDB());
+    return publicGroup(updated, {
+      isDefaultGroup: Boolean(defaultGroupId) && String(updated._id) === defaultGroupId,
+    });
   }
 
   async function listDiscoverable({ actor }) {
@@ -311,11 +343,19 @@ export const createGroupService = ({
     const members = await col("group_members");
     const requests = await col("group_join_requests");
     const all = await groups.find({}).sort({ createdAt: 1 }).toArray();
+    // Resolve the default ONCE per list, so the cards and the meeting service always agree.
+    const defaultGroupId = await resolveDefaultGroupId(await getDB());
     const result = [];
     for (const group of all) {
       const membership = await members.findOne({ groupId: group._id, userId: actor._id, status: "active" });
       const joinRequest = await requests.findOne({ groupId: group._id, userId: actor._id });
-      result.push(publicGroup(group, { membership, joinRequest }));
+      result.push(
+        publicGroup(group, {
+          membership,
+          joinRequest,
+          isDefaultGroup: Boolean(defaultGroupId) && String(group._id) === defaultGroupId,
+        })
+      );
     }
     return result;
   }
@@ -344,7 +384,18 @@ export const createGroupService = ({
       const user = await users.findOne({ _id: h.userId });
       if (user) queue.push(publicMember(user, { role: MEMBER_ROLE.MEMBER }));
     }
-    return { group: publicGroup(group, { membership }), members: roster, hands: queue, floor: publicFloor(group.floor) };
+    // The default group is resolved ONCE for this request; the client uses `meetingEnabled`
+    // to decide whether to render ANY meeting control.
+    const defaultGroupId = await resolveDefaultGroupId(await getDB());
+    return {
+      group: publicGroup(group, {
+        membership,
+        isDefaultGroup: Boolean(defaultGroupId) && String(group._id) === defaultGroupId,
+      }),
+      members: roster,
+      hands: queue,
+      floor: publicFloor(group.floor),
+    };
   }
 
 
@@ -547,6 +598,11 @@ export const createGroupService = ({
     await releaseFloorIfSpeaker(gid, targetId, "removed");
     await refreshMemberCount(gid);
     revokeSocketAccess(String(groupId), String(targetId));
+    // Media plane: drop the removed member from the SFU room too. Best-effort - the group
+    // removal has already succeeded and must not be undone by an unreachable SFU.
+    if (typeof revokeMeetingParticipant === "function") {
+      void revokeMeetingParticipant({ groupId: String(groupId), userId: String(targetId) }).catch(() => {});
+    }
     emit(`group:${groupId}`, "groupMembership", { groupId: String(groupId), userId: String(targetId), membership: null });
     return { removed: String(targetId) };
   }
@@ -561,6 +617,10 @@ export const createGroupService = ({
     await releaseFloorIfSpeaker(gid, actor._id, "left");
     await refreshMemberCount(gid);
     revokeSocketAccess(String(groupId), String(actor._id));
+    // Media plane: a member who leaves must not keep a live media session.
+    if (typeof revokeMeetingParticipant === "function") {
+      void revokeMeetingParticipant({ groupId: String(groupId), userId: String(actor._id) }).catch(() => {});
+    }
     emit(`group:${groupId}`, "groupMembership", { groupId: String(groupId), userId: String(actor._id), membership: null });
     return { left: true };
   }
@@ -711,13 +771,17 @@ export const createGroupService = ({
     if (!finalized) return null;
     // Finalize only ALREADY-ACCEPTED content (no fresh content is accepted here).
     const rev = finalized.transcript?.transcriptRevision ?? finalized.transcript?.revision ?? 0;
-    if (finalized.speakerLanguage && finalized.transcript?.originalText) {
+    const originalText = finalized.transcript?.originalText;
+    if (originalText) {
+      // Same fallback chain as the speaker-driven finalize: a turn without a stored language is
+      // still translated instead of being dropped.
+      const sourceLanguage = await resolveSourceLanguage({ turn: finalized });
       await scheduleTranslations({
         groupId,
         turnId,
         revision: rev,
-        text: finalized.transcript.originalText,
-        sourceLanguage: finalized.speakerLanguage,
+        text: originalText,
+        sourceLanguage,
         mode: "final",
       });
     }
@@ -905,10 +969,46 @@ export const createGroupService = ({
     return [...set];
   }
 
+  // WHY DID A ROOM TRANSLATE NOTHING? Reported ONCE per group+reason: a snapshot fires many
+  // times per second, so per-call logging would drown the console while a per-ROOM silence kept
+  // the cause invisible. Bounded (the map is dropped when it grows past 500 entries).
+  const reportedReasons = new Map();
+  const reportReasonOnce = (key, message, details) => {
+    const signature = JSON.stringify(details);
+    if (reportedReasons.get(key) === signature) return;
+    if (reportedReasons.size > 500) reportedReasons.clear();
+    reportedReasons.set(key, signature);
+    console.warn(message, details);
+  };
+
+  // WHICH LANGUAGE IS THIS TURN SPOKEN IN?
+  //
+  // The turn's own `speakerLanguage` is authoritative, but a turn can legitimately lack it (data
+  // written before the field existed, or a speaker whose profile had no language when the floor
+  // was granted - `startRecording` stores `null` then). Those turns used to be SKIPPED entirely:
+  // no translation, no diagnostic, and every reader silently kept the original language. Fall
+  // back to the actor, then to the speaker's CURRENT user document; "" then means "let the
+  // provider auto-detect" (Azure omits `from`).
+  async function resolveSourceLanguage({ turn, actor }) {
+    const fromTurn = String(turn?.speakerLanguage ?? "").trim().toLowerCase();
+    if (fromTurn) return fromTurn;
+    const fromActor = String(actor?.language ?? "").trim().toLowerCase();
+    if (fromActor) return fromActor;
+    const speakerId = turn?.speakerId ?? actor?._id;
+    if (!speakerId) return "";
+    try {
+      const user = await (await col("users")).findOne({ _id: oid(speakerId) });
+      return String(user?.language ?? "").trim().toLowerCase();
+    } catch {
+      return "";
+    }
+  }
+
   async function translateOne({ groupId, turnId, lang, revision, text, source, mode }) {
     const gid = oid(groupId);
     const turns = await col("group_turns");
     const key = `${revision}:${mode}`;
+    const revisionPath = `translations.${lang}.revision`;
     // Dedup key: one translation per (language, revision, mode). A newer revision
     // (or the final pass) uses a different key, so neither is blocked; an older
     // live pass can never re-claim a key it already used.
@@ -926,9 +1026,16 @@ export const createGroupService = ({
       out = await translate(text, source, lang, { mode });
     } catch (error) {
       // Isolated failure: only THIS language is marked failed; prior readable
-      // text (if any) is preserved and other languages are untouched.
+      // text (if any) is preserved and other languages are untouched. OUT-OF-ORDER: a late
+      // failure for an OLDER revision can never downgrade a newer completed translation.
       const failed = await turns.findOneAndUpdate(
-        { groupId: gid, turnId, isDeleted: { $ne: true }, [`translations.${lang}.pendingKey`]: key },
+        {
+          groupId: gid,
+          turnId,
+          isDeleted: { $ne: true },
+          [`translations.${lang}.pendingKey`]: key,
+          ...translationFailureFilter(revisionPath, revision),
+        },
         { $set: { [`translations.${lang}.status`]: "failed", [`translations.${lang}.errorCode`]: (error && error.code) || "translate_error", [`translations.${lang}.updatedAt`]: now() } },
         { returnDocument: "after" }
       );
@@ -936,7 +1043,17 @@ export const createGroupService = ({
       return { lang, failed: true };
     }
     const committed = await turns.findOneAndUpdate(
-      { groupId: gid, turnId, isDeleted: { $ne: true }, [`translations.${lang}.pendingKey`]: key },
+      {
+        groupId: gid,
+        turnId,
+        isDeleted: { $ne: true },
+        [`translations.${lang}.pendingKey`]: key,
+        // OUT-OF-ORDER: never overwrite text that belongs to a NEWER revision (equal is
+        // allowed so the final pass can replace its own live result).
+        ...translationCommitFilter(revisionPath, revision),
+        // A live result never replaces an already-committed final one.
+        ...(mode === "final" ? {} : notDowngradeFromFinalFilter(`translations.${lang}.mode`)),
+      },
       { $set: { [`translations.${lang}.text`]: out, [`translations.${lang}.revision`]: revision, [`translations.${lang}.mode`]: mode, [`translations.${lang}.status`]: "done", [`translations.${lang}.updatedAt`]: now() } },
       { returnDocument: "after" }
     );
@@ -946,13 +1063,32 @@ export const createGroupService = ({
 
   async function scheduleTranslations({ groupId, turnId, revision, text, sourceLanguage, mode, onlyLanguages }) {
     const source = (sourceLanguage || "").trim().toLowerCase();
-    // Without a saved source language we cannot translate; callers surface this
-    // explicitly rather than guessing.
-    if (!source) return { translated: [], skippedReason: "missing_source_language" };
-    let langs = onlyLanguages
-      ? onlyLanguages.map((l) => String(l).trim().toLowerCase())
+    const body = String(text ?? "").trim();
+    // Silence is not a failure: an empty snapshot has nothing to translate.
+    if (!body) return { translated: [], skippedReason: "empty_text" };
+
+    const candidates = onlyLanguages
+      ? onlyLanguages.map((l) => String(l).trim().toLowerCase()).filter(Boolean)
       : await activeMemberLanguages(groupId);
-    langs = langs.filter((l) => l && l !== source);
+    // The speaker's own language is already the original text, so it is never a target. When the
+    // source is UNKNOWN ("" -> provider auto-detect) nothing can be excluded; the same-language
+    // echo is rejected per language and isolated, which beats translating nothing at all.
+    const langs = [...new Set(candidates.filter((l) => l && l !== source))];
+
+    if (langs.length === 0) {
+      // There is genuinely nobody to translate FOR. This used to return silently, which made a
+      // room with no usable member languages look exactly like a provider outage.
+      const reason = source ? "no_other_languages" : "no_member_languages";
+      reportReasonOnce(`${groupId}:${reason}`, "[group-turn] nothing to translate:", {
+        groupId: String(groupId),
+        turnId: String(turnId),
+        mode: mode || "final",
+        source: source || "auto-detect",
+        reason,
+        candidateLanguages: candidates.length,
+      });
+      return { translated: [], skippedReason: reason };
+    }
 
     // QUEUE MODE: persist one durable intent per (language, revision, mode) and
     // let the dispatcher+worker translate out-of-band. The app route NEVER calls a
@@ -1136,10 +1272,41 @@ export const createGroupService = ({
       { $set: { "floor.leaseExpiresAt": new Date(now().getTime() + GROUP_HEARTBEAT_MS) } },
       { returnDocument: "after" }
     );
-    if (updated.speakerLanguage && text.trim()) {
-      await scheduleTranslations({ groupId, turnId, revision, text, sourceLanguage: updated.speakerLanguage, mode: "live" });
+    // 1) EMIT THE NATIVE SNAPSHOT IMMEDIATELY.
+    // The listener sees the speaker's words as they are recognized, with NO provider
+    // round-trip in front of them. This is what makes live captions live.
+    emit(`group:${groupId}`, "groupTurn", publicTurn(updated));
+
+    // 2) Translate the live snapshot into every active member language (mode "live", so it is
+    //    deduped per revision). BEST-EFFORT: a provider or DB failure must never suppress the
+    //    native caption above, nor the enriched emit below - but it must never be SILENT either:
+    //    a safe CODE is logged (never the transcript) so a broken provider or lookup is visible.
+    if (text.trim()) {
+      // A turn recorded before the speaker had a language (or before the field existed) has no
+      // `speakerLanguage`; resolving it here is the difference between translating the rest of
+      // the turn and never translating it at all.
+      const sourceLanguage = await resolveSourceLanguage({ turn: updated, actor });
+      if (sourceLanguage && !updated.speakerLanguage) {
+        // Backfill so later passes, the final pass and every reader label agree on the source.
+        await turns
+          .updateOne({ _id: updated._id, speakerLanguage: null }, { $set: { speakerLanguage: sourceLanguage } })
+          .catch(() => {});
+      }
+      try {
+        await scheduleTranslations({ groupId, turnId, revision, text, sourceLanguage, mode: "live" });
+      } catch (error) {
+        console.error("[group-turn] live translation pass failed:", {
+          groupId: String(groupId),
+          turnId: String(turnId),
+          revision,
+          code: error?.code || "translate_error",
+        });
+      }
     }
-    const fresh = await turns.findOne({ groupId: gid, turnId });
+
+    // 3) Emit AGAIN with the translations attached: readers switch to their own language
+    //    while the speaker is still talking (no finalize, no refresh).
+    const fresh = (await turns.findOne({ groupId: gid, turnId })) ?? updated;
     emit(`group:${groupId}`, "groupTurn", publicTurn(fresh));
     return { outcome: "accepted", turn: publicTurn(fresh) };
   }
@@ -1181,8 +1348,12 @@ export const createGroupService = ({
       { returnDocument: "after" }
     );
     await (await col("group_hands")).deleteOne({ groupId: gid, userId: actor._id });
-    if (finalized.speakerLanguage && text.trim()) {
-      await scheduleTranslations({ groupId, turnId, revision, text, sourceLanguage: finalized.speakerLanguage, mode: "final" });
+    // The FINAL pass must be complete before the turn is emitted, so the payload every listener
+    // receives already carries the text in their language - including for a turn whose source
+    // language had to be resolved (see resolveSourceLanguage).
+    if (text.trim()) {
+      const sourceLanguage = await resolveSourceLanguage({ turn: finalized, actor });
+      await scheduleTranslations({ groupId, turnId, revision, text, sourceLanguage, mode: "final" });
     }
     const fresh = await turns.findOne({ groupId: gid, turnId });
     emit(`group:${groupId}`, "groupFloor", { groupId: String(groupId), reason: "finalized" });
@@ -1255,17 +1426,17 @@ export const createGroupService = ({
     const turns = await col("group_turns");
     const res = await turns.insertOne(doc);
     // Translate for the room's active languages (queue-aware: queue mode persists durable
-    // intents and never calls a provider from the request path).
-    if (doc.speakerLanguage) {
-      await scheduleTranslations({
-        groupId,
-        turnId,
-        revision: 0,
-        text,
-        sourceLanguage: doc.speakerLanguage,
-        mode: "final",
-      });
-    }
+    // intents and never calls a provider from the request path). The ACTOR's language is the
+    // fallback when the stored speaker language is missing.
+    const messageSource = doc.speakerLanguage || String(actor?.language || "").trim().toLowerCase();
+    await scheduleTranslations({
+      groupId,
+      turnId,
+      revision: 0,
+      text,
+      sourceLanguage: messageSource,
+      mode: "final",
+    });
     const fresh =
       (await turns.findOne({ _id: res.insertedId })) ?? { ...doc, _id: res.insertedId };
     emit(`group:${groupId}`, "groupTurn", publicTurn(fresh));
@@ -1317,16 +1488,15 @@ export const createGroupService = ({
     if (!updated) throw new ApiError(409, "This message changed before your edit was applied.");
     // The NEW revision re-translates (the dedup key is per revision), so every reader
     // language catches up with the edited words instead of showing the old ones.
-    if (updated.speakerLanguage) {
-      await scheduleTranslations({
-        groupId,
-        turnId,
-        revision,
-        text,
-        sourceLanguage: updated.speakerLanguage,
-        mode: "final",
-      });
-    }
+    const editSource = updated.speakerLanguage || String(actor?.language || "").trim().toLowerCase();
+    await scheduleTranslations({
+      groupId,
+      turnId,
+      revision,
+      text,
+      sourceLanguage: editSource,
+      mode: "final",
+    });
     const fresh = (await turns.findOne({ _id: existing._id })) ?? updated;
     emit(`group:${groupId}`, "groupTurn", publicTurn(fresh));
     return { turn: publicTurn(fresh) };
@@ -1567,6 +1737,12 @@ export const createGroupService = ({
     listDiscoverable,
     getGroup,
     listMembers,
+    // Shared authorization guards. Exported so the MEETING (SFU) service enforces the SAME
+    // membership policy from ONE implementation instead of re-deriving it.
+    requireMembership,
+    requireParticipation,
+    requireGroupAccess,
+    requireGroupAdmin,
     requestJoin,
     listJoinRequests,
     decideJoinRequest,

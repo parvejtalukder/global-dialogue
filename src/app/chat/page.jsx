@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import ChatSidebar from "@/components/chat/ChatSidebar";
 import ChatWindow from "@/components/chat/ChatWindow";
 import DeleteMessageDialog from "@/components/chat/DeleteMessageDialog";
@@ -68,6 +68,12 @@ const Chat = () => {
   const isSystemAdmin = isSystemAdminUser(user);
   const groups = useGroups({ socket, dbUser, isSystemAdmin });
 
+  // The video meeting, when open, takes over the workspace: the leftmost list (users &
+  // conversations) is hidden so the stage + chat rail get the whole screen. `meetingEnabled`
+  // is part of the condition, so switching to another group restores the list immediately.
+  const [meetingOpen, setMeetingOpen] = useState(false);
+  const meetingWorkspaceOpen = Boolean(meetingOpen && groups.selected?.meetingEnabled);
+
   useEffect(() => {
     if (!loading && dbUser?._id) void groups.loadGroups();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -97,6 +103,7 @@ const Chat = () => {
       <main className="h-dvh min-h-[480px] w-full bg-slate-50 md:p-4 lg:p-6">
         <div className="mx-auto flex h-full max-w-[1600px] overflow-hidden border-slate-200 bg-white md:rounded-2xl md:border md:shadow-sm">
           <ChatSidebar
+            meetingActive={meetingWorkspaceOpen}
             mobileChatOpen={mobileChatOpen}
             listHidden={isListHidden({ mobileChatOpen, groupSelected: Boolean(groups.selected) })}
             activeTab={activeTab}
@@ -164,6 +171,7 @@ const Chat = () => {
               deletingMessageId={groups.deletingMessageId}
               connectionStatus={groups.connectionStatus}
               recovered={groups.recovered}
+              onMeetingOpenChange={setMeetingOpen}
             />
           ) : (
             <ChatWindow

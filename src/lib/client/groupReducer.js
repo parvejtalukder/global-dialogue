@@ -2,6 +2,37 @@
 // selection so history and live events combine consistently.
 import { isDeletedMessage } from "../shared/messages.js";
 
+// PER-LANGUAGE, REVISION-AWARE TRANSLATION MERGE.
+//
+// A live turn emits MANY translations for the same language (one per speech revision), and
+// socket delivery can reorder them. Rules:
+//   - an OLDER revision never overwrites a newer one (the stale payload is dropped);
+//   - at an EQUAL revision a completed translation wins over a pending/failed placeholder,
+//     so a transient failure can never erase readable text;
+//   - at an EQUAL revision a "final" result wins over a "live" one;
+//   - a language we have never seen is always accepted.
+// The merge is pure and idempotent, so replaying the same event changes nothing.
+export const mergeTranslations = (prev = {}, next = {}) => {
+  const out = { ...(prev || {}) };
+  for (const [lang, incoming] of Object.entries(next || {})) {
+    if (!lang || !incoming) continue;
+    const current = out[lang];
+    if (!current) {
+      out[lang] = incoming;
+      continue;
+    }
+    const incomingRev = Number(incoming.revision ?? 0);
+    const currentRev = Number(current.revision ?? 0);
+    if (incomingRev < currentRev) continue; // stale: never resurrect older text
+    if (incomingRev === currentRev) {
+      if (current.status === "done" && incoming.status !== "done") continue;
+      if (current.mode === "final" && incoming.mode !== "final") continue;
+    }
+    out[lang] = incoming;
+  }
+  return out;
+};
+
 export const mergeTurns = (existing, incoming) => {
   const map = new Map();
   for (const turn of [...(existing || []), ...(incoming || [])]) {
@@ -35,7 +66,9 @@ export const mergeTurns = (existing, incoming) => {
       // A higher revision is an EDIT (typed messages) or a newer snapshot (voice), so the
       // newer transcript always wins; an equal revision simply takes the incoming copy.
       transcript: nextRev >= prevRev ? turn.transcript : prev.transcript,
-      translations: { ...(prev.translations || {}), ...(turn.translations || {}) },
+      // Per-language guard: an out-of-order (older) translation payload is dropped instead of
+      // overwriting newer live text.
+      translations: mergeTranslations(prev.translations, turn.translations),
     });
   }
   return [...map.values()].sort((a, b) => a.turnId - b.turnId);

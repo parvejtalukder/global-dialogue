@@ -126,6 +126,7 @@ const GroupsSection = ({ groups, selectedGroupId, busy, onOpen, onRequestJoin, i
                 <p className="truncate text-sm font-semibold text-slate-800">{group.name}</p>
                 <p className="text-[11px] text-slate-400">
                   {group.memberCount} member{group.memberCount === 1 ? "" : "s"}
+                  {group.meetingEnabled ? " • video meetings" : ""}
                   {group.membership === "groupAdmin" ? " • admin" : isSystemAdmin ? " • system admin" : ""}
                 </p>
               </div>
