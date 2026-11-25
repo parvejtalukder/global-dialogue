@@ -7,20 +7,25 @@
 // for these endpoints, if it is ever needed again, belongs at the platform edge
 // (reverse proxy / WAF) rather than inside the room workflow.
 import { getDB } from "./db.js";
-import { translateText } from "./translate.js";
+import { translateMany, translateText } from "./translate.js";
 import { getIO } from "./socket.js";
 import { createGroupService } from "./groups.js";
-import { makeTranslationRunner } from "./translationPath.js";
+import { makeBatchTranslationRunner, makeTranslationRunner } from "./translationPath.js";
 import { uploadMessageImage, destroyMessageImage } from "./message-image.js";
 
 const runTranslation = makeTranslationRunner({ translateText });
+// ONE provider request per spoken snapshot, behind the same shared global gate.
+const runTranslationMany = makeBatchTranslationRunner({ translateMany });
 
 export const groupService = () =>
   createGroupService({
     getDB,
     translateText,
+    // Batched multilingual delivery: one Azure call for every target language in the room.
+    translateMany,
     getIO,
     runTranslation,
+    runTranslationMany,
     // Group images reuse the DM uploader/destroyer so both products share ONE
     // validation + Cloudinary contract (`kki/messages`, metadata stripped).
     uploadImage: uploadMessageImage,
@@ -30,6 +35,19 @@ export const groupService = () =>
     revokeMeetingParticipant: async ({ groupId, userId }) => {
       const { meetingService } = await import("./meetingFactory.js");
       return meetingService().revokeParticipant({ groupId, userId });
+    },
+    // Official mode is enforced at the SFU too (microphone revoked for non-floor participants).
+    // Imported LAZILY for the same reason as the eviction above: meetingFactory imports this
+    // module statically.
+    syncOfficialModeMedia: async (args) => {
+      const { meetingService } = await import("./meetingFactory.js");
+      return meetingService().syncOfficialMode(args);
+    },
+    // One-tap "Mute all guests": revoke every guest microphone at the SFU. Lazy import, same
+    // reason as above.
+    muteAllMeetingParticipants: async (args) => {
+      const { meetingService } = await import("./meetingFactory.js");
+      return meetingService().muteAllGuests(args);
     },
   });
 

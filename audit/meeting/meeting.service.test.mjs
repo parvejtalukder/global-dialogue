@@ -24,6 +24,9 @@ test("the default group issues { token, url, roomName } with the SERVER identity
     photoURL: "https://cdn.test/a.png",
     language: "bn",
     canSpeak: false,
+    // The room mode travels with the token metadata (display data; the group document stays
+    // authoritative and a live toggle is broadcast).
+    officialMode: true,
   });
 
   // exactly ONE idempotent LIVE meeting record per group
@@ -124,6 +127,37 @@ test("revokeParticipant removes the SFU participant with the meeting room name",
   assert.equal(result.removed, true);
   assert.equal(calls.removed.room, ROOM);
   assert.equal(calls.removed.identity, String(ACTOR._id));
+});
+
+test("muteAllGuests revokes every GUEST microphone in one sweep and skips the host", async () => {
+  const { service, calls } = makeService({
+    participants: [
+      { identity: "host", metadata: JSON.stringify({ canSpeak: true }) },
+      { identity: "guest-1", metadata: JSON.stringify({ canSpeak: false }) },
+      { identity: "guest-2", metadata: null },
+    ],
+  });
+  const result = await service.muteAllGuests({
+    groupId: String(DEFAULT_ID),
+    exceptIdentity: "host",
+  });
+  assert.equal(result.muted, 2);
+  assert.equal(result.skipped, 1);
+  assert.deepEqual(
+    calls.permissions.map((call) => call.identity).sort(),
+    ["guest-1", "guest-2"]
+  );
+  assert.deepEqual(calls.permissions[0].sources, ["camera"], "the microphone is revoked");
+});
+
+test("muteAllGuests is a safe no-op when nothing is connected", async () => {
+  const { service, calls } = makeService({ participants: [] });
+  assert.deepEqual(await service.muteAllGuests({ groupId: String(DEFAULT_ID) }), {
+    muted: 0,
+    skipped: 0,
+    room: ROOM,
+  });
+  assert.equal(calls.permissions.length, 0);
 });
 
 test("revocation NEVER throws into the group lifecycle", async () => {

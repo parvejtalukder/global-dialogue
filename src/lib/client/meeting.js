@@ -1,6 +1,8 @@
 // Pure client helpers for group video meetings. Framework-free (no React, no DOM) so the
 // 50-participant windowing, the active-speaker merge and the floor-aware mic policy are
 // unit-testable with `node --test` instead of only in a browser.
+import { readerText } from "./groupReducer.js";
+import { DELETED_MESSAGE_PLACEHOLDER } from "../shared/messages.js";
 
 // Visible-tile budget. The window NEVER renders more than this, so a 50+ participant room
 // cannot overwhelm a phone; the rest of the roster is still listed (and pageable).
@@ -143,47 +145,88 @@ export const buildMeetingWindow = ({
 };
 
 // FLOOR-AWARE MIC POLICY.
-// A listener may join, watch and listen; they may not open their microphone, and a member
-// who loses the floor mid-call is muted again (the hook applies `shouldMute`).
-export const resolveMicPolicy = ({ canSpeak = false, micRequested = false } = {}) => {
-  if (canSpeak) return { allowed: true, shouldMute: false, notice: "" };
+//
+// THE SHOW RULE: a joined participant may unmute. The rigid single-speaker floor was removed by
+// product decision - a 50-person panel speaks NATURALLY (concurrent, speaker-scoped turns), and
+// the moderator's "Mute all guests" action is what keeps the room clean. `canSpeak` (the floor
+// holder / a moderator) is now a LABEL, not a permission: it drives the spotlight and the
+// "you hold the floor" hint.
+//
+// `officialMode` only decides TRANSCRIPTION:
+//   true  -> Live Show: an unmuted mic also opens a translated turn,
+//   false -> Pre-Show Lobby: the mic is a plain call, no speech-to-text and no provider cost.
+export const resolveMicPolicy = ({ participant = true, officialMode = true } = {}) => {
+  const openCall = officialMode === false;
+  if (!participant) {
+    return {
+      allowed: false,
+      shouldMute: true,
+      openCall,
+      floorRequired: false,
+      notice: "Join the group to use the microphone.",
+    };
+  }
   return {
-    allowed: false,
-    // Muted by default AND whenever the floor is lost.
-    shouldMute: true,
-    notice: micRequested
-      ? "Raise your hand and wait for the floor to speak."
-      : "You are muted until you hold the floor.",
+    allowed: true,
+    shouldMute: false,
+    openCall,
+    floorRequired: false,
+    notice: "",
+  };
+};
+
+// WHAT A ROOM MODE MEANS FOR THE MIC + TRANSCRIPTION, in one place (mirrors the server rule):
+//
+//   officialMode === true  -> Live Show: any participant may unmute, and the SAME mic drives
+//                             transcription + translation (speaker-scoped, concurrent).
+//   officialMode === false -> Pre-Show Lobby: any participant may unmute, and transcription is
+//                             NEVER started (the server refuses voice turns outright).
+export const micPolicyForMode = ({ officialMode = true, participant = true } = {}) => {
+  const open = officialMode === false;
+  return {
+    openCall: open,
+    officialMode: !open,
+    allowed: Boolean(participant),
+    transcribe: Boolean(participant) && !open,
+    requiresFloor: false,
   };
 };
 
 // THE ONE UNIFIED MIC.
 //
 // A single control drives TWO things that must never diverge:
-//   - LiveKit microphone publishing (everyone HEARS the floor speaker natively), and
+//   - LiveKit microphone publishing (everyone HEARS the speaker natively), and
 //   - the browser SpeechRecognition engine (the transcript that becomes `group_turns`
 //     and is translated into chat).
-// Both are floor-gated: `publish === transcribe` in every state, so the button can never
-// leave one half on (e.g. audio live with no captions, or captions with no audio).
-export const resolveUnifiedMic = ({ canSpeak = false, micOn = false } = {}) => {
-  const allowed = Boolean(canSpeak);
+// In LIVE SHOW mode both are on together; in a PRE-SHOW LOBBY only the audio half exists
+// (`transcribe === false`), because an open call has no turns.
+export const resolveUnifiedMic = ({ participant = true, micOn = false, officialMode = true } = {}) => {
+  const open = officialMode === false;
+  const allowed = Boolean(participant);
   const on = allowed && Boolean(micOn);
   return {
+    officialMode: !open,
+    openCall: open,
     allowed,
     on,
     publish: on,
-    transcribe: on,
-    // Muting is always allowed, so a floor holder can always stop.
-    canToggle: Boolean(canSpeak || micOn),
-    notice: allowed ? "" : "Raise your hand and wait for the floor to speak.",
+    transcribe: on && !open,
+    // Muting is always allowed, so anyone can stop.
+    canToggle: Boolean(allowed || micOn),
+    notice: allowed ? "" : "Join the group to use the microphone.",
   };
 };
 
-export const unifiedMicLabel = ({ canSpeak = false, micOn = false } = {}) => {
-  if (micOn) return "Mute & stop transcription";
-  if (!canSpeak) return "Muted — hold the floor to speak";
-  return "Unmute & speak";
+export const unifiedMicLabel = ({ micOn = false, officialMode = true } = {}) => {
+  const open = officialMode === false;
+  if (micOn) return open ? "Mute microphone" : "Mute microphone & captions";
+  return open ? "Unmute microphone" : "Unmute & translate";
 };
+
+// How long an open turn may stay SILENT before it is finalized automatically. Speakers no longer
+// tap "Done": five seconds without a recognized word closes the turn cleanly (and a new one opens
+// if they keep talking), so a 50-person show reads as a stream of short captions.
+export const AUTO_FINALIZE_SILENCE_MS = 5000;
 
 // LIVE CAPTION for the meeting panel: the newest RECORDING turn of the floor holder, in the
 // reader's language when a live translation has already landed. This is the same data the
@@ -226,15 +269,20 @@ export const liveCaption = ({ turns = [], readerLanguage = "", floorSpeakerId = 
 //   - `stopTranscription`: transcription is running but the published audio disappeared
 //     (device removed, SFU track ended, out-of-band mute). Restricted to a mic this panel
 //     owns, so a chat-footer transcription started before joining is not killed.
+//
+// In a PRE-SHOW LOBBY (`officialMode === false`) transcription must always be stopped (an open
+// call has no turns). The floor is no longer consulted: a show speaker may stay unmuted while
+// silent, and only an ABANDONED start (audio live, no transcript, no start in flight) is closed.
 export const reconcileUnifiedMic = ({
-  canSpeak = false,
   micOn = false,
   speaking = false,
   starting = false,
   ownsMic = false,
+  officialMode = true,
 } = {}) => ({
-  closeMic: Boolean(micOn && (!canSpeak || (!speaking && !starting))),
-  stopTranscription: Boolean(ownsMic && speaking && !micOn),
+  closeMic: Boolean(micOn && !speaking && !starting),
+  stopTranscription:
+    Boolean(ownsMic && speaking && !micOn) || (officialMode === false && Boolean(speaking)),
 });
 
 // How long to wait for a transcript to appear after the audio went live. SpeechRecognition can
@@ -249,9 +297,10 @@ export const MEETING_BUBBLE_PAGE_SIZE = { desktop: 12, mobile: 8 };
 // WHO OWNS THE BIG SPOTLIGHT.
 //
 // Precedence, and the reason for it:
-//   1. a MANUAL PIN (the viewer explicitly chose someone) — always wins;
-//   2. the FLOOR holder (the moderated speaker — the one everybody should be looking at);
-//   3. a LiveKit active speaker (native audio activity);
+//   1. a MANUAL PIN (the viewer explicitly chose someone) - always wins;
+//   2. a LiveKit ACTIVE SPEAKER (native audio levels) - in a show, the person TALKING is the
+//      person to watch, and the stage switches smoothly as the audio moves between speakers;
+//   3. the FLOOR holder / HOST (the moderated speaker, or the room's host when nobody is loud);
 //   4. SELF-FALLBACK: with nobody speaking, show the local user large, so the stage is never
 //      empty and the viewer can check their own camera;
 //   5. the first participant, purely so a silent room still renders something.
@@ -260,6 +309,7 @@ export const pickSpotlight = ({
   participants = [],
   activeSpeakerIds = [],
   floorSpeakerId = null,
+  hostSpeakerId = null,
   currentUserId = "",
   pinnedId = null,
 } = {}) => {
@@ -270,8 +320,9 @@ export const pickSpotlight = ({
 
   return (
     find(pinnedId) ||
-    find(floorSpeakerId) ||
     (activeSpeakerIds || []).map((id) => find(id)).find(Boolean) ||
+    find(floorSpeakerId) ||
+    find(hostSpeakerId) ||
     find(currentUserId) ||
     list[0]
   );
@@ -284,6 +335,7 @@ export const buildSpotlightLayout = ({
   participants = [],
   activeSpeakerIds = [],
   floorSpeakerId = null,
+  hostSpeakerId = null,
   currentUserId = "",
   pinnedId = null,
   pageSize = MEETING_BUBBLE_PAGE_SIZE.desktop,
@@ -293,6 +345,7 @@ export const buildSpotlightLayout = ({
     participants,
     activeSpeakerIds,
     floorSpeakerId,
+    hostSpeakerId,
     currentUserId,
     pinnedId,
   });
@@ -361,4 +414,94 @@ export const meetingStatusLabel = (status) => {
     default:
       return "Not joined";
   }
+};
+
+// ---- STATIC LANGUAGE LABEL (per caption) ----------------------------------------------
+//
+// The viewer's reading language is DB-backed (profile language + the room preference the server
+// records), so the board offers NO in-call selector. This helper only renders the small,
+// read-only language tag next to a translated caption (`EN` / `BN` / …); it defaults to EN for
+// the first paint before the hook has a group open.
+export const readingLanguageLabel = (language) => {
+  const code = String(language ?? "").trim();
+  return code ? code.toUpperCase() : "EN";
+};
+
+// ---- LIVE TRANSLATION CAPTION BOARD ---------------------------------------------------
+//
+// The right rail (desktop) / the section below the stage (mobile) renders a CONTINUOUS feed of
+// spoken turns in the viewer's language. This helper is the whole selection + language rule,
+// kept pure so it is unit-testable without a DOM:
+//
+//   - VOICE turns only (a typed message belongs to the chat, not the caption board),
+//   - EMPTY turns, deleted flags AND "This message was deleted" tombstones are dropped, so a
+//     deletion never leaves a cluttering line behind,
+//   - the text is the viewer's translation when one exists, otherwise the source,
+//   - the feed is chronological and capped, so a 50-person show never grows an unbounded list.
+export const CAPTION_BOARD_LIMIT = 40;
+
+const isTombstoneText = (value) => String(value ?? "").trim() === DELETED_MESSAGE_PLACEHOLDER;
+
+export const buildCaptionFeed = ({ turns = [], readerLanguage = "", limit = CAPTION_BOARD_LIMIT } = {}) => {
+  const max = Math.max(1, Math.min(Number(limit) || CAPTION_BOARD_LIMIT, 200));
+  const feed = [];
+  const seen = new Set();
+  for (const turn of turns || []) {
+    if (!turn || turn.isDeleted === true) continue;
+    if ((turn.kind || "voice") !== "voice") continue;
+    // IDEMPOTENT BY TURN: even if a merge ever hands this function the same turn twice, the
+    // board shows it ONCE (no duplicated caption lines).
+    const key = String(turn.turnId ?? turn._id ?? "");
+    if (key) {
+      if (seen.has(key)) continue;
+      seen.add(key);
+    }
+    const original = String(turn.transcript?.originalText || "").trim();
+    if (!original || isTombstoneText(original)) continue;
+    const read = readerText(turn, readerLanguage);
+    const translated = read?.showing === "translated";
+    const text = String(read?.text || "").trim() || original;
+    // A thin realtime payload can carry the placeholder as its only readable text even when the
+    // `isDeleted` flag has not been merged yet - filter by CONTENT as well as by flag.
+    if (!text || isTombstoneText(text)) continue;
+    feed.push({
+      turnId: turn.turnId,
+      speakerId: String(turn.speakerId ?? ""),
+      live: turn.state !== "final",
+      translated,
+      text,
+      language: translated ? String(readerLanguage || "").toLowerCase() : null,
+      updatedAt: turn.updatedAt || turn.createdAt || null,
+    });
+  }
+  return feed.slice(-max);
+};
+
+// The admin toggle's single source of wording (never a raw emoji, never a bare boolean).
+export const officialModeLabel = ({ officialMode = true } = {}) =>
+  officialMode ? "Live translation: ON" : "Live translation: OFF";
+
+export const officialModeNotice = ({ officialMode = true } = {}) =>
+  officialMode
+    ? "Live Show: every unmuted speaker is transcribed and translated automatically."
+    : "Pre-show lobby: an open audio/video call. No transcription, no translation cost.";
+
+// ---- SHOW SHELL LAYOUT ----------------------------------------------------------------
+//
+// While the call is open the rail is a LIVE SHOW surface, not a chat: the Caption Board takes
+// the FULL remaining height and the text timeline + composer are not rendered at all (which also
+// means a phone can never pop the keyboard open mid-show). Closing/leaving the call restores the
+// normal group chat immediately.
+//
+// Pure and framework-free, so the exact contract is unit-testable without a DOM.
+export const meetingShellLayout = ({ meetingOpen = false } = {}) => {
+  const open = Boolean(meetingOpen);
+  return {
+    meetingOpen: open,
+    stageVisible: open,
+    // The board owns the whole rail below the header (flex-1 min-h-0), not a capped strip.
+    captionBoardExpanded: open,
+    chatVisible: !open,
+    composerVisible: !open,
+  };
 };

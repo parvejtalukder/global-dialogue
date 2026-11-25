@@ -69,24 +69,29 @@ test("a spotlighted participant is pinned to the front", () => {
   assert.equal(ranked[0].identity, "b");
 });
 
-test("a listener is muted by default and refused the microphone WITH a reason", () => {
-  assert.deepEqual(resolveMicPolicy({ canSpeak: false, micRequested: false }), {
-    allowed: false,
-    shouldMute: true,
-    notice: "You are muted until you hold the floor.",
-  });
-  const attempt = resolveMicPolicy({ canSpeak: false, micRequested: true });
-  assert.equal(attempt.allowed, false);
-  assert.equal(attempt.shouldMute, true);
-  assert.match(attempt.notice, /Raise your hand/);
-});
-
-test("the floor holder may publish audio", () => {
-  assert.deepEqual(resolveMicPolicy({ canSpeak: true }), {
+test("ANY joined participant may unmute - the floor is no longer a mic lock", () => {
+  assert.deepEqual(resolveMicPolicy({ participant: true }), {
     allowed: true,
     shouldMute: false,
+    openCall: false,
+    floorRequired: false,
     notice: "",
   });
+  // The same is true before the show starts (lobby): a plain open call.
+  assert.deepEqual(resolveMicPolicy({ participant: true, officialMode: false }), {
+    allowed: true,
+    shouldMute: false,
+    openCall: true,
+    floorRequired: false,
+    notice: "",
+  });
+});
+
+test("a NON-participant is refused the microphone WITH a reason", () => {
+  const refused = resolveMicPolicy({ participant: false });
+  assert.equal(refused.allowed, false);
+  assert.equal(refused.shouldMute, true);
+  assert.match(refused.notice, /Join the group/);
 });
 
 test("participant metadata is parsed defensively", () => {

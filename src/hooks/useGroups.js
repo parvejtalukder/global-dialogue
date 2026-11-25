@@ -16,6 +16,7 @@ import {
   shouldRequestHistory,
 } from "@/lib/client/groupLanguage";
 import { toSpeechLocale } from "@/lib/speech/languages";
+import { AUTO_FINALIZE_SILENCE_MS } from "@/lib/client/meeting";
 import {
   classifySpeechError,
   detectSpeechRecognition,
@@ -62,6 +63,10 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
   const [readerLanguage, setReaderLanguage] = useState("");
   const [languageBusy, setLanguageBusy] = useState(false);
   const [languageNotice, setLanguageNotice] = useState("");
+  // "Mute all guests" is broadcast by the host: this monotonically increasing stamp is what the
+  // meeting panel watches to close the local microphone (a counter, not a timestamp, so two
+  // actions in the same millisecond are still distinguishable).
+  const [muteAllAt, setMuteAllAt] = useState(0);
 
   const groupIdRef = useRef("");
   const sessionRef = useRef("");
@@ -72,7 +77,6 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
   const lastSentRef = useRef("");
   const startingRef = useRef(false);
   const voiceGenRef = useRef(0);
-  const voiceWatchdogRef = useRef(null);
   const turnsRef = useRef([]);
   const requestingRef = useRef([]);
   // Mirror of the reading language for stale-proof async checks, plus a run counter so a
@@ -85,6 +89,9 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
   const isAdmin = detail?.group?.membership === "groupAdmin" || adminUser;
   const floor = detail?.floor || null;
   const iHoldFloor = floor?.speakerId && floor.speakerId === currentUserId;
+  // The room's mode. `true` (default) = Live Show: transcription + translation run. `false` =
+  // pre-show lobby: a plain call, with zero provider cost.
+  const officialMode = detail?.group?.officialMode !== false;
 
   // List/create live under /api/groups (the API uses an OPTIONAL catch-all, so the
   // base path is handled too). Loading errors are caught here so a failed list
@@ -132,15 +139,16 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
       const id = groupId || groupIdRef.current;
       const next = normalizeLanguage(language);
       const before = previous == null ? readerLanguageRef.current : normalizeLanguage(previous);
-      // Cheapest and most decisive guard first: with no finalized turn there is nothing
-      // to prepare, so no request is made and the strict `history` rate limit (5/min) is
-      // left untouched for rooms that actually have history.
-      if (!hasHistoryToPrepare({ turns })) {
-        return { ok: true, skipped: true, generated: 0, reason: "no_history" };
-      }
+      // The request now does TWO things server-side: it records this member's language FOR THIS
+      // ROOM (`group_members.historyLanguage`, which is what makes future turns translate into
+      // it) and it backfills older final turns. So it must be sent even when the room has no
+      // finalized history yet - only a resync to the language already in use is skipped.
       if (!shouldRequestHistory({ groupId: id, language: next, previous: before })) {
         return { ok: true, skipped: true, generated: 0 };
       }
+      // With no finalized turn there is nothing to back-fill, so ONE call is enough (it only
+      // records the preference) and no page loop is entered.
+      const hasHistory = hasHistoryToPrepare({ turns });
       languageRunRef.current += 1;
       const run = languageRunRef.current;
       const superseded = () => languageRunRef.current !== run || readerLanguageRef.current !== next;
@@ -154,6 +162,7 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
           const res = await apiFetch(request.path, { method: request.method, body: request.body });
           const made = Number(res?.data?.generated) || 0;
           generated += made;
+          if (!hasHistory) break;
           if (!nextHistoryPage({ generated: made, limit: READER_HISTORY_LIMIT, page })) break;
         }
         if (superseded()) return { ok: true, generated, superseded: true };
@@ -366,6 +375,20 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
   const clearHands = () => act((id) => apiFetch(`/groups/${id}/hands/clear`, { method: "POST" }));
   const setTurnLimit = (turnLimitMs) => act((id) => apiFetch(`/groups/${id}/turn-limit`, { method: "POST", body: JSON.stringify({ turnLimitMs }) }));
 
+  // ---- SHOW CONTROLS (moderator) ------------------------------------------------------
+  // Official mode is PERSISTED on the group and broadcast over Socket.IO; the server also
+  // reconciles the SFU. Both actions are re-authorized server-side on every call.
+  const setOfficialMode = (officialMode) =>
+    act((id) =>
+      apiFetch(`/groups/${id}/meeting/official`, {
+        method: "POST",
+        body: JSON.stringify({ officialMode: officialMode === true }),
+      })
+    );
+  // One tap: revoke every guest microphone at the SFU and broadcast `groupMuteAll`.
+  const muteAllGuests = () => act((id) => apiFetch(`/groups/${id}/meeting/mute-all`, { method: "POST" }));
+
+
   const decideJoinRequest = useCallback(
     async (requestId, approve) => {
       if (!gid) return;
@@ -498,8 +521,29 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
     [loadGroups]
   );
 
-  // ---- speaking (voice → translated text), explicit start/stop only ----
+  // ---- speaking (voice → translated text): CONCURRENT, speaker-scoped turns ------------
+  //
+  // A Live Show has no rigid floor hand-off: any member may unmute, and every unmuted speaker
+  // owns a TURN OF THEIR OWN on the server (`speakerId`-scoped). This hook therefore:
+  //   - opens a fresh turn whenever transcription starts,
+  //   - auto-finalizes it after ~5s of silence and opens the next one (no "Done" tap),
+  //   - auto-RESTARTS the browser recognizer when the engine ends an utterance, and
+  //   - never stops because somebody ELSE started speaking.
   const activeTurnRef = useRef(null);
+  const listeningRef = useRef(false);
+  const silenceTimerRef = useRef(null);
+  const restartTimerRef = useRef(null);
+
+  const clearVoiceTimers = useCallback(() => {
+    if (silenceTimerRef.current) {
+      clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = null;
+    }
+    if (restartTimerRef.current) {
+      clearTimeout(restartTimerRef.current);
+      restartTimerRef.current = null;
+    }
+  }, []);
 
   const sendSnapshot = useCallback(async (text, gen) => {
     const id = groupIdRef.current;
@@ -514,20 +558,18 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
     }).catch(() => {});
   }, []);
 
-  // Stop drains finals, finalizes with a BOUNDED await, and ALWAYS returns the
-  // control to a usable state (never stuck in "finalizing").
+  // STOP = close the turn (bounded), stop the recognizer and stop auto-restarting it.
   const stopSpeaking = useCallback(async () => {
+    listeningRef.current = false;
     voiceGenRef.current += 1; // invalidate any in-flight recognition callbacks
-    if (voiceWatchdogRef.current) {
-      clearTimeout(voiceWatchdogRef.current);
-      voiceWatchdogRef.current = null;
-    }
+    clearVoiceTimers();
     const rec = recRef.current;
     recRef.current = null;
     if (rec) {
       try {
         rec.onresult = null;
         rec.onend = null;
+        rec.onerror = null;
         rec.stop();
       } catch {
         /* ignore */
@@ -540,6 +582,9 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
     setSpeaking(false);
     setSpeakerStatus("finalizing");
     activeTurnRef.current = null;
+    finalsRef.current = "";
+    interimRef.current = "";
+    lastSentRef.current = "";
     recordVoiceEvent("group_stop", null, { active: false, stopped: true });
     if (id && turnId != null) {
       revRef.current += 1;
@@ -553,11 +598,16 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
       ]);
     }
     setSpeakerStatus("idle");
-  }, []);
+  }, [clearVoiceTimers]);
 
   const startSpeaking = useCallback(async () => {
     const id = groupIdRef.current;
-    if (!id || !iHoldFloor || startingRef.current || recRef.current) return;
+    if (!id || startingRef.current || recRef.current) return;
+    // PRE-SHOW LOBBY: audio only. No speech recognition, no voice turn, no translation cost.
+    if (detail?.group?.officialMode === false) {
+      setError("Translation is off in the pre-show lobby. The host can switch Live Show on.");
+      return;
+    }
     const Ctor = detectSpeechRecognition();
     if (!Ctor) {
       setError("Speech recognition isn't available in this browser. You can still type.");
@@ -570,45 +620,90 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
     startingRef.current = true;
     voiceGenRef.current += 1;
     const gen = voiceGenRef.current;
-    const sessionId = newSessionId();
-    sessionRef.current = sessionId;
-    try {
-      // Explicit "start recording": the server creates the turn ONLY for the
-      // member who actually holds the floor (server-authoritative; single speaker).
-      // The REQUEST carries our view of the floor (that is the CAS the server validates),
-      // but the AUTHORITATIVE turn id is the one the server RETURNS: `activeTurnRef` feeds
-      // every later PATCH / heartbeat / finalize / interrupt URL, and a re-granted or
-      // re-created turn can carry a different id than our possibly-stale `floor` copy.
-      const started = await apiFetch(`/groups/${id}/turns`, {
-        method: "POST",
-        body: JSON.stringify({ turnId: floor?.turnId, sessionId }),
-      });
-      const createdTurnId =
-        started?.data?.turn?.turnId ??
-        started?.data?.floor?.turnId ??
-        floor?.turnId ??
-        null;
-      if (createdTurnId == null) {
-        // Never address an UNKNOWN turn: `/turns/null` endpoints would fail and the mic
-        // would record into nothing. Surface the failure instead of starting unusable.
-        setError("The server did not return a turn id. Please start speaking again.");
-        recordVoiceEvent("group_start_failed", "turn_id_missing", { active: false });
-        return;
-      }
-      if (!isCurrentSession(gen, voiceGenRef.current)) {
-        // Superseded during the await -> clean up, do NOT start the mic.
-        await apiFetch(`/groups/${id}/turns/${createdTurnId}/interrupt`, { method: "POST" }).catch(() => {});
-        return;
-      }
-      activeTurnRef.current = createdTurnId;
+    listeningRef.current = true;
+    setError("");
+
+    let engine = null;
+    // Only the FIRST turn may adopt the moderator's floor turn id; later segments of the same
+    // speaking session are always fresh speaker-scoped turns (reopening a finalized floor turn
+    // would resurrect it).
+    let firstTurn = true;
+
+    const resetBuffers = () => {
       revRef.current = 0;
       finalsRef.current = "";
       interimRef.current = "";
       lastSentRef.current = "";
+    };
+
+    // Open a SPEAKER-SCOPED turn. The server allocates the id (concurrent speakers do not share
+    // the floor); the returned id is authoritative for every later PATCH/heartbeat/finalize.
+    const openTurn = async () => {
+      const sessionId = newSessionId();
+      sessionRef.current = sessionId;
+      const floorTurnId = firstTurn && iHoldFloor ? floor?.turnId : null;
+      firstTurn = false;
+      const started = await apiFetch(`/groups/${id}/turns`, {
+        method: "POST",
+        body: JSON.stringify({ turnId: floorTurnId, sessionId }),
+      });
+      const createdTurnId = started?.data?.turn?.turnId ?? started?.data?.floor?.turnId ?? null;
+      if (createdTurnId == null) {
+        const missing = new Error("The server did not return a turn id. Please unmute and try again.");
+        missing.code = "turn_id_missing";
+        throw missing;
+      }
+      resetBuffers();
+      activeTurnRef.current = createdTurnId;
       setSpeakerStatus("recording");
       setSpeaking(true);
-      recordVoiceEvent("group_listening", null, { active: true });
+    };
 
+    // Close the OPEN turn (the server's finalize is idempotent, so a race is harmless).
+    const finalizeActive = async () => {
+      const turnId = activeTurnRef.current;
+      const sessionId = sessionRef.current;
+      const text = joinWithoutOverlap(finalsRef.current, interimRef.current);
+      activeTurnRef.current = null;
+      if (turnId == null) return;
+      revRef.current += 1;
+      await apiFetch(`/groups/${id}/turns/${turnId}/finalize`, {
+        method: "POST",
+        body: JSON.stringify({ sessionId, revision: revRef.current, originalText: text }),
+      }).catch(() => {});
+      resetBuffers();
+    };
+
+    // AUTO-FINALIZE: ~5s without a recognized word closes the turn (nobody taps "Done").
+    const armSilence = () => {
+      if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = setTimeout(() => {
+        silenceTimerRef.current = null;
+        void rotate();
+      }, AUTO_FINALIZE_SILENCE_MS);
+    };
+
+    // Rotation keeps the SHOW flowing: close the silent turn, then open the next one while the
+    // same recognizer keeps running (no gap, no second permission prompt).
+    const rotate = async () => {
+      if (!isCurrentSession(gen, voiceGenRef.current) || !listeningRef.current) return;
+      if (activeTurnRef.current == null) return;
+      await finalizeActive();
+      if (!isCurrentSession(gen, voiceGenRef.current) || !listeningRef.current) return;
+      try {
+        await openTurn();
+        // The browser engine often ENDS itself on silence; make sure a fresh recognizer is
+        // running for the new turn so the microphone is never live without captions.
+        if (!recRef.current && listeningRef.current) startEngine();
+        armSilence();
+      } catch (err) {
+        setError(err?.message || "Could not continue transcription.");
+        void stopSpeaking();
+      }
+    };
+
+    const startEngine = () => {
+      if (!isCurrentSession(gen, voiceGenRef.current) || !listeningRef.current) return;
       const rec = new Ctor();
       rec.continuous = true;
       rec.interimResults = true;
@@ -616,6 +711,7 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
       rec.lang = toSpeechLocale(dbUser.language) || dbUser.language;
       rec.onresult = (event) => {
         if (!isCurrentSession(gen, voiceGenRef.current)) return; // stale callback
+        armSilence(); // any recognized word postpones the automatic finalize
         let interim = "";
         for (let i = event.resultIndex; i < event.results.length; i += 1) {
           const result = event.results[i];
@@ -643,27 +739,61 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
       rec.onerror = (event) => {
         if (!isCurrentSession(gen, voiceGenRef.current)) return;
         const info = classifySpeechError(event?.error);
+        // A silent open microphone legitimately reports `no-speech`; the auto-finalize timer
+        // already handles silence, so this must not tear the show down.
+        if (info.code === "no-speech") return;
         setError(info.message);
         recordVoiceEvent("group_error", info.code, { active: false });
         if (info.terminal) void stopSpeaking();
       };
       rec.onend = () => {
         if (!isCurrentSession(gen, voiceGenRef.current)) return;
-        if (recRef.current) void stopSpeaking();
+        recRef.current = null;
+        if (!listeningRef.current) return;
+        // AUTO-RESTART ON UTTERANCE END: mobile engines end the session at every pause. A short
+        // delay avoids the engine's own "already started" race; the turn and its buffers stay.
+        restartTimerRef.current = setTimeout(() => {
+          restartTimerRef.current = null;
+          if (isCurrentSession(gen, voiceGenRef.current) && listeningRef.current && !recRef.current) {
+            engine?.();
+          }
+        }, 250);
       };
       recRef.current = rec;
-      rec.start();
+      try {
+        rec.start();
+      } catch {
+        recRef.current = null;
+        restartTimerRef.current = setTimeout(() => {
+          restartTimerRef.current = null;
+          if (isCurrentSession(gen, voiceGenRef.current) && listeningRef.current && !recRef.current) {
+            engine?.();
+          }
+        }, 400);
+      }
+    };
+    engine = startEngine;
+
+    try {
+      await openTurn();
+      if (!isCurrentSession(gen, voiceGenRef.current) || !listeningRef.current) {
+        await finalizeActive();
+        return;
+      }
+      recordVoiceEvent("group_listening", null, { active: true });
+      startEngine();
+      armSilence();
     } catch (err) {
-      setError(err.message || "Could not start speaking.");
+      setError(err.message || "Could not start the microphone.");
       setSpeaking(false);
       setSpeakerStatus("idle");
-      recordVoiceEvent("group_start_failed", "start_failed", { active: false });
+      listeningRef.current = false;
+      recordVoiceEvent("group_start_failed", err?.code || "start_failed", { active: false });
       // The guard at the top of this callback returns SILENTLY for any truthy
       // `recRef.current`, so a failed start must release the recognizer here — otherwise
       // the control stays dead for the rest of the session with no way back.
       recRef.current = null;
-      // The server turn was already created: release it too, or the room keeps a speaker
-      // who never recorded and the floor is held until the lease/cap expires.
+      // The server turn was already created: release it too.
       const createdTurnId = activeTurnRef.current;
       activeTurnRef.current = null;
       if (createdTurnId != null) {
@@ -672,7 +802,7 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
     } finally {
       startingRef.current = false;
     }
-  }, [iHoldFloor, floor, dbUser, sendSnapshot, stopSpeaking]);
+  }, [detail, iHoldFloor, floor, dbUser, sendSnapshot, stopSpeaking]);
 
 
   // Keep a cursor ref of the newest turnId for bounded reconnect catch-up.
@@ -686,9 +816,35 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
     const sameGroup = (payload) => String(payload?.groupId) === groupIdRef.current;
     const onFloor = (payload) => {
       if (!sameGroup(payload)) return;
-      setDetail((d) => (d ? { ...d, floor: payload.floor } : d));
-      // If we were recording and no longer hold the turn, stop locally NOW.
-      if (payload.floor?.speakerId !== currentUserId && recRef.current) void stopSpeaking();
+      setDetail((d) => (d ? { ...d, floor: payload.floor ?? d.floor } : d));
+      // CONCURRENT SPEAKERS: a floor change is NOT a reason to stop an ordinary speaker. The
+      // only case that closes transcription here is an explicit switch to the pre-show lobby.
+      if (payload?.officialMode === false && recRef.current) void stopSpeaking();
+    };
+    // The room mode changed (admin toggle). Merge ONLY the mode (a broadcast `publicGroup` does
+    // not carry this viewer's membership, so spreading it would erase `membership`/admin rights)
+    // and stop transcription when the show is switched off into a lobby.
+    const onOfficial = (payload) => {
+      if (!sameGroup(payload)) return;
+      setDetail((d) =>
+        d
+          ? {
+              ...d,
+              group: { ...d.group, officialMode: payload.officialMode === true },
+              floor: payload.floor ?? d.floor,
+            }
+          : d
+      );
+      if (payload.officialMode !== true && recRef.current) void stopSpeaking();
+    };
+    // "Mute all guests": the HOST is excluded server-side, but the broadcast reaches everyone.
+    // A guest closes the browser recognizer (a live turn cannot continue without a microphone)
+    // and the meeting panel force-mutes the LiveKit track via `muteAllAt`.
+    const onMuteAll = (payload) => {
+      if (!sameGroup(payload)) return;
+      setMuteAllAt((value) => value + 1);
+      const byMe = String(payload?.by ?? "") === currentUserId;
+      if (!byMe && recRef.current) void stopSpeaking();
     };
     const onHands = (payload) => {
       // Best-effort resync: a transient failure must never become an unhandled rejection.
@@ -697,6 +853,16 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
     const onTurn = (turn) => {
       if (String(turn?.groupId) === groupIdRef.current) {
         setTurns((prev) => mergeTurns(prev, [turn]));
+        // A moderator closed OUR turn (end/interrupt) while the recognizer kept running: stop
+        // cleanly instead of streaming revisions the server would refuse.
+        if (
+          recRef.current &&
+          activeTurnRef.current != null &&
+          String(turn?.turnId) === String(activeTurnRef.current) &&
+          turn?.state !== "recording"
+        ) {
+          void stopSpeaking();
+        }
       }
     };
     const onMembership = (payload) => {
@@ -786,6 +952,8 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
     socket.on("disconnect", onDisconnect);
     socket.on("connect_error", onConnectError);
     socket.on("groupFloor", onFloor);
+    socket.on("groupOfficial", onOfficial);
+    socket.on("groupMuteAll", onMuteAll);
     socket.on("groupHands", onHands);
     socket.on("groupTurn", onTurn);
     socket.on("groupMembership", onMembership);
@@ -795,6 +963,8 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
       socket.off("disconnect", onDisconnect);
       socket.off("connect_error", onConnectError);
       socket.off("groupFloor", onFloor);
+      socket.off("groupOfficial", onOfficial);
+      socket.off("groupMuteAll", onMuteAll);
       socket.off("groupHands", onHands);
       socket.off("groupTurn", onTurn);
       socket.off("groupMembership", onMembership);
@@ -853,6 +1023,9 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
     floor,
     iHoldFloor,
     currentUserId,
+    // Room mode + the host "mute all" stamp (the meeting panel watches it).
+    officialMode,
+    muteAllAt,
     speakerStatus: effectiveSpeakerStatus,
     connectionStatus,
     recovered,
@@ -875,6 +1048,9 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
     removeHand,
     clearHands,
     setTurnLimit,
+    // Show controls: mode toggle + one-tap guest mute (moderator only, re-authorized).
+    setOfficialMode,
+    muteAllGuests,
     decideJoinRequest,
     createGroup,
     startSpeaking,

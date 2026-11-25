@@ -139,6 +139,18 @@ const dispatch = async ({ method, path, actor, body, request, query = {} }) => {
     if (rest[0] === "end" && method === "POST") {
       return { data: await meetings.endMeeting({ actor, groupId }) };
     }
+    // POST /meeting/official -> ADMIN: Official dialogue <-> open call.
+    // `officialMode: true` restores the floor rule + transcription/translation;
+    // `officialMode: false` turns the room into a plain open group call.
+    if (rest[0] === "official" && method === "POST") {
+      return {
+        data: await svc.setOfficialMode({ actor, groupId, officialMode: body.officialMode === true }),
+      };
+    }
+    // POST /meeting/mute-all -> ADMIN: mute every guest at the SFU and broadcast it.
+    if (rest[0] === "mute-all" && method === "POST") {
+      return { data: await svc.muteAllGuests({ actor, groupId }) };
+    }
     throw new ApiError(405, "Method not allowed.");
   }
 

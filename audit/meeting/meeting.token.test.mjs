@@ -30,7 +30,7 @@ test("participant token carries the joinable room grant and the server identity"
     apiSecret: SECRET,
     identity: "65f000000000000000000001",
     name: "Ayesha",
-    metadata: buildParticipantMetadata({ displayName: "Ayesha", language: "bn", canSpeak: true }),
+    metadata: buildParticipantMetadata({ displayName: "Ayesha", language: "bn", canSpeak: true, officialMode: true }),
     room: meetingRoomName("abc"),
     nowMs: Date.UTC(2026, 0, 1, 0, 0, 0),
   });
@@ -54,7 +54,13 @@ test("participant token carries the joinable room grant and the server identity"
   assert.ok(claims.payload.jti, "a unique id is always present");
 
   const metadata = JSON.parse(claims.payload.metadata);
-  assert.deepEqual(metadata, { displayName: "Ayesha", photoURL: null, language: "bn", canSpeak: true });
+  assert.deepEqual(metadata, {
+    displayName: "Ayesha",
+    photoURL: null,
+    language: "bn",
+    canSpeak: true,
+    officialMode: true,
+  });
 });
 
 test("admin token is room-scoped and NOT joinable", () => {

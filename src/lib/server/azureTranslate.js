@@ -71,19 +71,47 @@ export const azureSource = (code) => {
   return AUTO_SOURCES.has(value.toLowerCase()) ? "" : value;
 };
 
-export const buildAzureUrl = ({ endpoint, source, target }) => {
+// Normalize a SINGLE target or a LIST of targets into unique Azure language tags, preserving
+// the caller's order (the response is matched back by tag, and a deterministic order keeps the
+// wire request and its tests stable).
+export const azureTargets = (value) => {
+  const list = Array.isArray(value) ? value : [value];
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    const tag = azureLanguage(item);
+    if (!tag) continue;
+    const key = tag.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(tag);
+  }
+  return out;
+};
+
+// MULTI-TARGET: Azure Translator v3 accepts the `to` parameter REPEATEDLY in ONE request
+// (`&to=en&to=hi&to=bn`) and answers every translation in the same element. That turns a
+// 50-person room's per-language fan-out into a single HTTP call.
+export const buildAzureUrl = ({ endpoint, source, target, targets } = {}) => {
   const base = String(endpoint || AZURE_TRANSLATE_ENDPOINT).replace(/\/+$/, "");
   const url = new URL(`${base}/translate`);
   url.searchParams.set("api-version", AZURE_API_VERSION);
   const from = azureSource(source);
   if (from) url.searchParams.set("from", from);
-  url.searchParams.set("to", azureLanguage(target));
+  const list = azureTargets(targets !== undefined ? targets : target);
+  if (list.length === 0) {
+    // Preserve the historical single-target shape (an empty `to=`), so a caller error is still
+    // classified by the provider rather than by a local exception.
+    url.searchParams.set("to", azureLanguage(target));
+  } else {
+    for (const tag of list) url.searchParams.append("to", tag);
+  }
   return url.toString();
 };
 
 // The complete wire request (URL + headers + body). `Ocp-Apim-Subscription-Region` is sent ONLY
 // when a region is configured: Azure rejects a region header for global (non-regional) keys.
-export const buildAzureRequest = ({ text, source, target, config }) => {
+export const buildAzureRequest = ({ text, source, target, targets, config }) => {
   const cfg = config || azureConfig();
   const headers = {
     "Ocp-Apim-Subscription-Key": cfg.key,
@@ -91,7 +119,7 @@ export const buildAzureRequest = ({ text, source, target, config }) => {
   };
   if (cfg.region) headers["Ocp-Apim-Subscription-Region"] = cfg.region;
   return {
-    url: buildAzureUrl({ endpoint: cfg.endpoint, source, target }),
+    url: buildAzureUrl({ endpoint: cfg.endpoint, source, target, targets }),
     headers,
     body: JSON.stringify([{ Text: String(text ?? "") }]),
   };
@@ -128,23 +156,38 @@ export const parseAzureResponse = ({ status, ok, payload, retryAfterSeconds = nu
     const code = providerStatusCode(status) || "provider_http";
     return fails(code, "Translation provider request failed.", status, { providerCode });
   }
-  // A successful translation is a one-element array:
-  // [{ detectedLanguage, translations: [{ text, to }] }]
+  // A successful translation is a one-element array whose `translations` list carries ONE entry
+  // per requested `to`:
+  // [{ detectedLanguage, translations: [{ text, to }, ...] }]
   if (!Array.isArray(payload) || payload.length === 0) {
     return fails("provider_malformed", "Translation provider returned an invalid response.", status);
   }
   const entry = payload[0] && typeof payload[0] === "object" ? payload[0] : {};
-  const first = Array.isArray(entry.translations) ? entry.translations[0] : null;
-  if (!first || typeof first !== "object") {
+  const list = Array.isArray(entry.translations) ? entry.translations : [];
+  const translations = list
+    .filter((item) => item && typeof item === "object" && typeof item.text === "string")
+    .map((item) => ({ to: item.to || null, text: item.text }));
+  if (translations.length === 0) {
     return fails("provider_malformed", "Translation provider returned an invalid response.", status);
   }
+  // Language-keyed map for the batched callers. Keys are the CANONICAL app spelling (lowercase
+  // BCP-47, see `translateCodes`), so `zh-Hans`/`en-US` look up exactly as they were requested.
+  const byLanguage = {};
+  for (const item of translations) {
+    if (!item.to) continue;
+    byLanguage[String(item.to).trim().toLowerCase()] = item.text;
+  }
+  const first = translations[0];
   return {
     ok: true,
     // An empty string here IS a failure, but that rule is owned by the shared output contract
     // (`provider_empty`), so it is returned as-is instead of being duplicated.
-    text: typeof first.text === "string" ? first.text : "",
+    text: first.text,
     detectedLanguage: entry.detectedLanguage?.language || null,
     to: first.to || null,
+    // The complete set: one entry per requested target language.
+    translations,
+    byLanguage,
   };
 };
 
@@ -158,8 +201,10 @@ const providerError = (result) => {
   return error;
 };
 
-// Perform ONE translation. Throws `{ code }` errors only (never provider text, never keys).
-export const azureTranslate = async ({ text, source, target, signal, config, fetchImpl } = {}) => {
+// Perform ONE translation request. `target` (single) and `targets` (list) are both accepted; a
+// list is sent as repeated `to=` parameters in ONE request. Throws `{ code }` errors only (never
+// provider text, never keys).
+export const azureTranslate = async ({ text, source, target, targets, signal, config, fetchImpl } = {}) => {
   const cfg = config || azureConfig();
   if (!cfg.key) {
     const error = new Error("AZURE_TRANSLATOR_KEY_1 (or AZURE_TRANSLATOR_KEY_2) is not configured.");
@@ -167,7 +212,7 @@ export const azureTranslate = async ({ text, source, target, signal, config, fet
     throw error;
   }
 
-  const request = buildAzureRequest({ text, source, target, config: cfg });
+  const request = buildAzureRequest({ text, source, target, targets, config: cfg });
   const doFetch = fetchImpl || globalThis.fetch;
   const response = await doFetch(request.url, {
     method: "POST",
@@ -213,7 +258,14 @@ export const azureTranslate = async ({ text, source, target, signal, config, fet
     if (Number(result.status) === 401 && !cfg.region) error.hint = "missing_region";
     throw error;
   }
-  return { text: result.text, detectedLanguage: result.detectedLanguage, to: result.to };
+  return {
+    text: result.text,
+    detectedLanguage: result.detectedLanguage,
+    to: result.to,
+    // Every requested language, so a batched caller can commit each one.
+    translations: result.translations || [{ to: result.to, text: result.text }],
+    byLanguage: result.byLanguage || (result.to ? { [String(result.to).toLowerCase()]: result.text } : {}),
+  };
 };
 
 // NON-SECRET readiness/diagnostics for ops (`/api/health`). It reports whether a key is present

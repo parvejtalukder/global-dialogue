@@ -74,6 +74,21 @@ const toTurnId = (value) => {
   return Number.isFinite(num) ? num : value;
 };
 
+// ---- OFFICIAL MODE ("Live Show" <-> "Pre-Show Lobby") ------------------------------------
+//
+// Persisted on the GROUP document as `officialMode` (see ./officialMode.js for the two modes):
+//
+//   ON  - LIVE SHOW: every unmuted speaker gets a speakerId-scoped turn that is transcribed
+//         and translated. Speakers may talk CONCURRENTLY: the floor is a moderation spotlight,
+//         not a lock on the microphone.
+//   OFF - PRE-SHOW LOBBY: a plain audio/video call. No voice turn is opened, so no
+//         speech-to-text and no Azure request ever runs.
+//
+// Re-exported here because every group-facing caller/tests import them from this module.
+import { defaultOfficialMode, officialModeOf } from "./officialMode.js";
+export { defaultOfficialMode, officialModeOf };
+
+
 // `isDefaultGroup` is SUPPLIED by the caller (resolved once per request against the
 // database) rather than inferred from a field on the document: the UI must never advertise
 // a meeting for a group the meeting service would reject. `meetingEnabled` is the
@@ -91,6 +106,9 @@ export const publicGroup = (
   turnLimitMs: Number(group.turnLimitMs) || 0,
   isDefault: Boolean(isDefaultGroup),
   meetingEnabled: Boolean(isDefaultGroup),
+  // The room's mode, so every client renders the same controls: Official dialogue (floor-gated
+  // audio + transcription/translation) or an open call (free mic, no transcript).
+  officialMode: officialModeOf(group),
   membership: membership && membership.status === "active" ? membership.role : null,
   joinRequestStatus: joinRequest ? joinRequest.status : null,
   createdAt: group.createdAt,
@@ -165,14 +183,25 @@ export const publicFloor = (floor) =>
 export const createGroupService = ({
   getDB,
   translateText,
+  // BATCHED translation (ONE provider request for every target language). `translateMany`
+  // returns `{ translations: { lang: text }, failures: { lang: { code, message } } }`; a
+  // single-language `translateText` remains the fallback and the queue path.
+  translateMany = null,
   getIO,
   runTranslation,
+  // Queue-gated batched runner (shared provider slots). Optional: when absent the direct
+  // `translateMany` is used (and when THAT is absent, per-language `translate`).
+  runTranslationMany = null,
   // Message-image storage, injected exactly like the DB/translator/socket so the whole
   // message lifecycle stays unit-testable without Cloudinary. Wired in groupsFactory.js.
   uploadImage = null,
   destroyImage = null,
   // Best-effort SFU eviction when a member is removed or leaves (meetingFactory).
   revokeMeetingParticipant = null,
+  // Best-effort SFU microphone sync when an admin flips Official mode (meetingFactory).
+  syncOfficialModeMedia = null,
+  // Best-effort SFU "mute all guests" (meetingFactory). Never fails the moderator action.
+  muteAllMeetingParticipants = null,
   now = () => new Date(),
 }) => {
   const col = async (name) => (await getDB()).collection(name);
@@ -180,6 +209,9 @@ export const createGroupService = ({
   // Translation ALWAYS goes through the shared execution path (never a bare
   // translateText when a shared path is configured).
   const translate = runTranslation || translateText;
+  // BATCHED path: one provider request for all target languages. Absent in tests that only
+  // inject `translateText`, in which case the per-language loop below is used unchanged.
+  const translateBatch = runTranslationMany || translateMany;
 
   const loadActor = async (firebaseUid) => {
     const users = await col("users");
@@ -231,21 +263,28 @@ export const createGroupService = ({
   const requireGroupAccess = async (groupId, actor) => {
     const membership = await getMembership(groupId, actor._id);
     if (membership) return membership;
-    if (isSystemAdmin(actor)) return null;
+    if (isSystemAdmin(actor)) {
+      // A system admin is FORMALLY REGISTERED as an active member on first access (idempotent:
+      // an existing active row costs no write), so the roster, the group counters and
+      // `activeMemberLanguages` all agree that they are in this room.
+      return (await ensureSystemAdminMembership(groupId, actor)) || null;
+    }
     throw new ApiError(403, "You are not a member of this group.");
   };
 
   // PARTICIPATION policy — used by hands, speaking eligibility, recording,
   // updates, heartbeat and finalization: an ACTIVE member OR an authoritative
-  // system admin (`users.role === "admin"`) may participate. An admin participates
-  // WITHOUT a membership document, but this grants NO membership, NO speaking
-  // permission and NO microphone — the single speaking floor and the explicit
-  // "start" action still apply. Membership-ONLY actions (e.g. Leave) keep using
+  // system admin (`users.role === "admin"`) may participate. The single speaking floor and the
+  // explicit "start" action still apply. Membership-ONLY actions (e.g. Leave) keep using
   // requireMembership().
   const requireParticipation = async (groupId, actor) => {
     const membership = await getMembership(groupId, actor._id);
     if (membership) return membership;
-    if (isSystemAdmin(actor)) return null;
+    if (isSystemAdmin(actor)) {
+      // Meeting entry, speaking and history all funnel through here, so this is also where an
+      // admin becomes a real member of the room the first time they touch it.
+      return (await ensureSystemAdminMembership(groupId, actor)) || null;
+    }
     throw new ApiError(403, "You are not a member of this group.");
   };
 
@@ -257,22 +296,9 @@ export const createGroupService = ({
     return isSystemAdmin(user);
   };
 
-  // THE FLOOR IS THE POSTING PERMISSION. Posting a message into the room (typed text or
-  // an image) requires the CURRENT floor - granted or actively recording - exactly like
-  // speaking does, so one member's words never collide with another's turn. Read from the
-  // DATABASE, never from the request, and re-checked on EVERY write.
-  const requireFloorHolder = async (groupId, actor) => {
-    const gid = toObjectId(groupId);
-    const floor = (await (await col("groups")).findOne({ _id: gid }))?.floor;
-    const holds =
-      floor &&
-      String(floor.speakerId ?? "") === String(actor._id) &&
-      (floor.state === FLOOR.GRANTED || floor.state === FLOOR.RECORDING);
-    if (!holds) {
-      throw new ApiError(403, "You need the floor before you can post in this group.");
-    }
-    return floor;
-  };
+  // THE FLOOR IS A MODERATION SPOTLIGHT, not a posting or speaking lock. The 50-person show
+  // removed the manual hand-off: several unmuted speakers own their own turns at once.
+  // Typed messages only require active participation; the floor is a moderation spotlight.
 
   // ---- groups ----
   async function createGroup({ actor, name, description, rules, imageUrl }) {
@@ -367,8 +393,17 @@ export const createGroupService = ({
     const groups = await col("groups");
     const group = await groups.findOne({ _id: oid(groupId) });
     if (!group) throw new ApiError(404, "Group not found.");
-    const membership = await getMembership(group._id, actor._id);
-    if (!membership && !isSystemAdmin(actor)) throw new ApiError(403, "You are not a member of this group.");
+    // Opening the room REGISTERS a system admin as a real member (idempotent, no write when an
+    // active row exists), so the roster they are about to receive already contains them.
+    const existingMembership = await getMembership(group._id, actor._id);
+    const membership = existingMembership || (await ensureSystemAdminMembership(group._id, actor));
+    if (!membership) throw new ApiError(403, "You are not a member of this group.");
+    if (!existingMembership) {
+      // The registration just added a row and recomputed `memberCount`: re-read it, otherwise the
+      // payload describes one member fewer than the roster it carries.
+      const refreshed = await groups.findOne({ _id: group._id });
+      if (refreshed) group.memberCount = refreshed.memberCount;
+    }
     const members = await col("group_members");
     const users = await col("users");
     const memberDocs = await members.find({ groupId: group._id, status: "active" }).toArray();
@@ -407,6 +442,67 @@ export const createGroupService = ({
     await groups.findOneAndUpdate({ _id: groupId }, { $set: { memberCount: n } }, { returnDocument: "after" });
     return n;
   };
+
+  // ---- system-admin membership ----
+  //
+  // A SYSTEM ADMIN can enter ANY group without joining it (`requireParticipation`), which is
+  // deliberate. "No row anywhere", though, has real costs: the admin is invisible to
+  // `activeMemberLanguages`, absent from the member roster and the group counters, and a
+  // room-specific language choice has nowhere to live - so their profile language never reached
+  // the room and their `history-language` choice silently vanished.
+  //
+  // This registers them ONCE as a real active member. It grants them NOTHING they did not already
+  // have: `privilegeRank` ranks a system admin at 100 from `users.role` alone, and every
+  // membership-only action (leave, roster) is theirs to take anyway.
+  //
+  // Idempotent by construction: an ACTIVE row is returned untouched (no write at all), an
+  // INACTIVE row is re-activated in place, and a missing row is created. `group_members` carries a
+  // UNIQUE (groupId, userId) index, so a concurrent insert loses with E11000 and is resolved by
+  // re-reading - a duplicate row can never appear. Writes happen ONLY in the two non-active cases.
+  const SYSTEM_ADMIN_MEMBERSHIP_ROLE = "admin";
+
+  async function ensureSystemAdminMembership(groupId, user) {
+    if (!isSystemAdmin(user) || user?._id == null) return null;
+    if (!ObjectId.isValid(String(groupId)) || !ObjectId.isValid(String(user._id))) return null;
+    const gid = toObjectId(groupId);
+    const uid = toObjectId(user._id);
+    // Both id forms: rows written before normalisation store the ids as strings.
+    const pair = { groupId: { $in: [gid, String(gid)] }, userId: { $in: [uid, String(uid)] } };
+    const members = await col("group_members");
+    const existing = await members.findOne(pair);
+    if (existing?.status === "active") return existing;
+    // Never register against a group that does not exist.
+    const group = await (await col("groups")).findOne({ _id: gid });
+    if (!group) return null;
+    const ts = now();
+    if (existing) {
+      const revived = await members.findOneAndUpdate(
+        { _id: existing._id },
+        { $set: { status: "active", role: SYSTEM_ADMIN_MEMBERSHIP_ROLE, updatedAt: ts } },
+        { returnDocument: "after" }
+      );
+      await refreshMemberCount(gid);
+      invalidateLanguageCache(groupId);
+      return revived || { ...existing, status: "active", role: SYSTEM_ADMIN_MEMBERSHIP_ROLE };
+    }
+    try {
+      await members.insertOne({
+        groupId: gid,
+        userId: uid,
+        role: SYSTEM_ADMIN_MEMBERSHIP_ROLE,
+        status: "active",
+        joinedAt: ts,
+        addedBy: uid,
+        systemAdmin: true,
+      });
+    } catch (error) {
+      // E11000: another request registered the same admin first - use its row.
+      if (String(error?.code) !== "11000") throw error;
+    }
+    await refreshMemberCount(gid);
+    invalidateLanguageCache(groupId);
+    return members.findOne(pair);
+  }
 
   const revokeSocketAccess = (groupId, userId) => {
     const io = getIO?.();
@@ -551,6 +647,8 @@ export const createGroupService = ({
         );
       }
       await refreshMemberCount(gid);
+      // A new active member can bring a NEW reading language into the room.
+      invalidateLanguageCache(groupId);
       emit(`group:${groupId}`, "groupMembership", { groupId: String(groupId), userId: String(decided.userId), membership: "member" });
     }
     return { state: decided.status, idempotent: false };
@@ -597,6 +695,7 @@ export const createGroupService = ({
     await hands.deleteOne({ groupId: gid, userId: targetId });
     await releaseFloorIfSpeaker(gid, targetId, "removed");
     await refreshMemberCount(gid);
+    invalidateLanguageCache(groupId);
     revokeSocketAccess(String(groupId), String(targetId));
     // Media plane: drop the removed member from the SFU room too. Best-effort - the group
     // removal has already succeeded and must not be undone by an unreachable SFU.
@@ -616,6 +715,7 @@ export const createGroupService = ({
     await hands.deleteOne({ groupId: gid, userId: actor._id });
     await releaseFloorIfSpeaker(gid, actor._id, "left");
     await refreshMemberCount(gid);
+    invalidateLanguageCache(groupId);
     revokeSocketAccess(String(groupId), String(actor._id));
     // Media plane: a member who leaves must not keep a live media session.
     if (typeof revokeMeetingParticipant === "function") {
@@ -747,6 +847,120 @@ export const createGroupService = ({
     return { turnLimitMs: value };
   }
 
+  // ---- official mode toggle (moderator only) ----
+  //
+  // See `officialModeOf` for the two modes. Switching is never cosmetic:
+  //   OFF -> ON : the floor rule returns. The SFU is asked to revoke the microphone of every
+  //               participant who does not hold the floor (best-effort), and every client is
+  //               told immediately so it can force-mute and re-render floor controls.
+  //   ON -> OFF : a turn that is recording is FINALIZED first (final transcript + translations),
+  //               so an open call never leaves a half-open floor behind; then the SFU grants the
+  //               microphone back to everyone.
+  // Idempotent: asking for the mode the room is already in performs no write, no emit and no
+  // SFU traffic.
+  async function setOfficialMode({ actor, groupId, officialMode }) {
+    await requireGroupAdmin(groupId, actor);
+    const next = officialMode === true;
+    const gid = oid(groupId);
+    const ts = now();
+    const groups = await col("groups");
+    const before = await groups.findOne({ _id: gid });
+    if (!before) throw new ApiError(404, "Group not found.");
+    const defaultGroupId = await resolveDefaultGroupId(await getDB());
+    const isDefaultGroup = Boolean(defaultGroupId) && String(gid) === defaultGroupId;
+
+    if (officialModeOf(before) === next) {
+      rememberOfficialMode(groupId, next);
+      return { officialMode: next, changed: false, group: publicGroup(before, { isDefaultGroup }) };
+    }
+
+    const updated = await groups.findOneAndUpdate(
+      { _id: gid },
+      { $set: { officialMode: next, officialModeBy: actor._id, officialModeAt: ts, updatedAt: ts } },
+      { returnDocument: "after" }
+    );
+    // The LIVE path reads this cache on every snapshot: flip it BEFORE anything else so the
+    // switch is effective immediately (and a lobby can never leak one extra provider call).
+    rememberOfficialMode(groupId, next);
+
+    // Leaving official dialogue: close the active turn cleanly before the floor disappears.
+    if (!next && updated?.floor?.speakerId) {
+      await releaseFloorIfSpeaker(gid, updated.floor.speakerId, "official_off");
+    }
+
+    const fresh = (await groups.findOne({ _id: gid })) || updated;
+    const floor = publicFloor(fresh.floor);
+    const group = publicGroup(fresh, { isDefaultGroup });
+
+    // ONE event every client already listens to, carrying the whole group so a listener that
+    // only tracks `groupOfficial` still converges with one that merges `groupDetail`.
+    emit(`group:${groupId}`, "groupOfficial", {
+      groupId: String(groupId),
+      officialMode: next,
+      by: String(actor._id),
+      floor,
+      group,
+    });
+    emit(`group:${groupId}`, "groupFloor", {
+      groupId: String(groupId),
+      floor,
+      officialMode: next,
+      reason: "official_mode",
+    });
+
+    // Best-effort SFU enforcement: revoke (or restore) microphone publishing. Never fails the
+    // toggle - the clients apply the same rule locally and the DB is already updated.
+    if (typeof syncOfficialModeMedia === "function") {
+      try {
+        await syncOfficialModeMedia({
+          groupId: String(groupId),
+          officialMode: next,
+          floorSpeakerId: floor.speakerId,
+        });
+      } catch {
+        // the mode is authoritative in the database and broadcast above
+      }
+    }
+
+    return { officialMode: next, changed: true, floor, group };
+  }
+
+  // ---- MUTE ALL GUESTS (moderator) ------------------------------------------------------
+  //
+  // A 50-person show needs a single, instant "everyone but the host is muted" action; asking a
+  // moderator to mute 49 tiles is not a moderation tool. Two halves, both best-effort:
+  //
+  //   1. the SFU revokes the microphone of every GUEST (a participant whose join metadata did
+  //      not grant `canSpeak`, i.e. not the host/moderator), and
+  //   2. `groupMuteAll` is broadcast so every client force-mutes immediately, even if the SFU is
+  //      unreachable or a participant joined after the list was read.
+  //
+  // The acting moderator is never muted, and the mode (show/lobby) is irrelevant: this is a
+  // deliberate moderation action, not a policy.
+  async function muteAllGuests({ actor, groupId }) {
+    await requireGroupAdmin(groupId, actor);
+    let result = { muted: 0, unsupported: true };
+    if (typeof muteAllMeetingParticipants === "function") {
+      try {
+        result = await muteAllMeetingParticipants({
+          groupId: String(groupId),
+          exceptIdentity: String(actor._id),
+        });
+      } catch {
+        // The broadcast below still reaches every connected client.
+        result = { muted: 0, unsupported: false, failed: true };
+      }
+    }
+    const payload = {
+      groupId: String(groupId),
+      by: String(actor._id),
+      muted: Number(result?.muted) || 0,
+      at: now(),
+    };
+    emit(`group:${groupId}`, "groupMuteAll", payload);
+    return { ...result, muted: payload.muted, broadcast: true };
+  }
+
   // ---- floor (server-authoritative, monotonic turn ids) ----
   const nextTurnId = async (groupId) => {
     const counters = await col("counters");
@@ -772,7 +986,7 @@ export const createGroupService = ({
     // Finalize only ALREADY-ACCEPTED content (no fresh content is accepted here).
     const rev = finalized.transcript?.transcriptRevision ?? finalized.transcript?.revision ?? 0;
     const originalText = finalized.transcript?.originalText;
-    if (originalText) {
+    if (originalText && (await cachedOfficialMode(groupId))) {
       // Same fallback chain as the speaker-driven finalize: a turn without a stored language is
       // still translated instead of being dropped.
       const sourceLanguage = await resolveSourceLanguage({ turn: finalized });
@@ -956,17 +1170,162 @@ export const createGroupService = ({
 
 
   // ---- multilingual delivery ----
-  async function activeMemberLanguages(groupId) {
-    const gid = oid(groupId);
-    const memberDocs = await (await col("group_members")).find({ groupId: gid, status: "active" }).toArray();
-    const users = await col("users");
-    const set = new Set();
-    for (const m of memberDocs) {
-      const u = await users.findOne({ _id: m.userId });
-      const lang = (u?.language || "").trim().toLowerCase();
-      if (lang) set.add(lang);
+  // The GROUP-SPECIFIC reading preference a member sets with
+  // `POST /api/groups/:id/history-language` (`generateHistoryLanguage`). Both spellings are
+  // honoured so data written under either name keeps working.
+  const READER_LANGUAGE_FIELDS = ["historyLanguage", "readerLanguage"];
+  const readerPreferenceOf = (membership) => {
+    for (const field of READER_LANGUAGE_FIELDS) {
+      const value = String(membership?.[field] ?? "").trim().toLowerCase();
+      if (value) return value;
     }
-    return [...set];
+    return "";
+  };
+
+  // ---- ROOM TARGET-LANGUAGE CACHE (50-person scale) -------------------------------------
+  //
+  // `activeMemberLanguages` is read on EVERY live speech snapshot (a speaker can emit several
+  // per second). The lookup itself costs THREE collection scans (group prefs, memberships and
+  // profile languages), so in a 50-person show it would be the single most expensive query in
+  // the request path. The room's language SET changes rarely, so it is cached in memory for a
+  // short TTL and INVALIDATED IMMEDIATELY on every event that can change it:
+  //
+  //   - a member joins / a join request is approved,
+  //   - a member leaves / is removed (or an admin is registered),
+  //   - `POST /history-language` records a per-room reading language.
+  //
+  // `GROUP_LANGUAGE_CACHE_TTL_MS=0` disables the cache (useful for debugging a stale room).
+  // The cache is per SERVICE INSTANCE, so tests and separate processes never share entries.
+  const LANGUAGE_CACHE_TTL_MS = (() => {
+    const raw = Number(process.env.GROUP_LANGUAGE_CACHE_TTL_MS);
+    return Number.isFinite(raw) && raw >= 0 ? raw : 20000;
+  })();
+  const LANGUAGE_CACHE_MAX_ENTRIES = 500;
+  const languageCache = new Map(); // String(groupId) -> { at: number, languages: string[] }
+  const languageCacheStats = { hits: 0, misses: 0 };
+
+  const invalidateLanguageCache = (groupId) => {
+    if (groupId == null || groupId === "") {
+      languageCache.clear();
+      return;
+    }
+    languageCache.delete(String(groupId));
+  };
+
+  const readLanguageCache = (groupId) => {
+    if (LANGUAGE_CACHE_TTL_MS <= 0) return null;
+    const key = String(groupId);
+    const entry = languageCache.get(key);
+    if (!entry) return null;
+    if (now().getTime() - entry.at >= LANGUAGE_CACHE_TTL_MS) {
+      languageCache.delete(key);
+      return null;
+    }
+    return entry.languages;
+  };
+
+  const writeLanguageCache = (groupId, languages) => {
+    if (LANGUAGE_CACHE_TTL_MS <= 0) return languages;
+    const key = String(groupId);
+    languageCache.set(key, { at: now().getTime(), languages: [...languages] });
+    // Bounded: drop the OLDEST entries instead of growing without limit in a long-lived process.
+    while (languageCache.size > LANGUAGE_CACHE_MAX_ENTRIES) {
+      const oldest = languageCache.keys().next().value;
+      languageCache.delete(oldest);
+    }
+    return languages;
+  };
+
+  // ---- ROOM MODE CACHE (same reasoning as the language cache) ---------------------------
+  //
+  // The LIVE snapshot path must not re-read the group document just to answer "are we
+  // translating right now?". A mode flip invalidates this entry immediately, so a lobby switch
+  // is honoured by the very next snapshot while the steady state reads nothing.
+  const OFFICIAL_CACHE_TTL_MS = 15000;
+  const officialModeCache = new Map(); // String(groupId) -> { at, value }
+  const officialModeCacheStats = { hits: 0, misses: 0 };
+
+  const rememberOfficialMode = (groupId, value) => {
+    officialModeCache.set(String(groupId), { at: now().getTime(), value: value === true });
+    return value === true;
+  };
+
+  const cachedOfficialMode = async (groupId, groupDoc = null) => {
+    const key = String(groupId);
+    const entry = officialModeCache.get(key);
+    if (entry && now().getTime() - entry.at < OFFICIAL_CACHE_TTL_MS) {
+      officialModeCacheStats.hits += 1;
+      return entry.value;
+    }
+    officialModeCacheStats.misses += 1;
+    const group = groupDoc || (await (await col("groups")).findOne({ _id: oid(groupId) }));
+    return rememberOfficialMode(groupId, officialModeOf(group));
+  };
+
+  // EVERY language the room must be translated INTO.
+  //
+  // THREE sources, because "who reads this room" cannot be answered from one collection:
+  //   1. `groups.groupLanguagePrefs` - a per-user map written by `history-language`. This is the
+  //      only place that can hold a choice made by a SYSTEM ADMIN, who participates in a room
+  //      WITHOUT a membership row (see requireParticipation): their preference used to have
+  //      nowhere to live, so it silently vanished and the room kept translating for nobody.
+  //   2. `group_members.historyLanguage` / `readerLanguage` - the per-room choice of a member,
+  //      read for BOTH ObjectId and string forms of the id (legacy rows store either).
+  //   3. `users.language` - the profile default, resolved in ONE query for every id known above.
+  async function computeMemberLanguages(groupId) {
+    const gid = oid(groupId);
+    const groupKey = String(groupId);
+    const set = new Set();
+    // String(id) -> the raw id, so a user is resolved once even if several sources mention them.
+    const userIds = new Map();
+
+    // 1. Group-level preferences (system admins included).
+    const groups = await col("groups");
+    const group = await groups.findOne({ _id: gid });
+    for (const [userId, language] of Object.entries(group?.groupLanguagePrefs || {})) {
+      const value = String(language ?? "").trim().toLowerCase();
+      if (value) set.add(value);
+      if (userId) userIds.set(String(userId), userId);
+    }
+
+    // 2. Active memberships. `$in` covers a groupId stored as an ObjectId OR as a string.
+    const memberDocs = await (await col("group_members"))
+      .find({ groupId: { $in: [gid, groupKey] }, status: "active" })
+      .toArray();
+    for (const membership of memberDocs) {
+      const preferred = readerPreferenceOf(membership);
+      if (preferred) set.add(preferred);
+      if (membership.userId != null) userIds.set(String(membership.userId), membership.userId);
+    }
+
+    // 3. Profile languages, in ONE query (this runs on every live snapshot, so a per-member
+    //    lookup made a 50-member room cost 50 round-trips per snapshot). Each id is supplied in
+    //    BOTH forms: a preference key is a string while `users._id` is an ObjectId.
+    const ids = [];
+    for (const id of userIds.values()) {
+      ids.push(id);
+      if (typeof id === "string" && ObjectId.isValid(id)) ids.push(new ObjectId(id));
+    }
+    if (ids.length > 0) {
+      const members = await (await col("users")).find({ _id: { $in: ids } }).toArray();
+      for (const user of members) {
+        const lang = String(user?.language ?? "").trim().toLowerCase();
+        if (lang) set.add(lang);
+      }
+    }
+    // Sorted so the target order (and therefore the provider call order) is deterministic.
+    return [...set].sort();
+  }
+
+  // Public (cached) reader: the ONE place that answers "which languages does this room need?".
+  async function activeMemberLanguages(groupId) {
+    const cached = readLanguageCache(groupId);
+    if (cached) {
+      languageCacheStats.hits += 1;
+      return [...cached];
+    }
+    languageCacheStats.misses += 1;
+    return writeLanguageCache(groupId, await computeMemberLanguages(groupId));
   }
 
   // WHY DID A ROOM TRANSLATE NOTHING? Reported ONCE per group+reason: a snapshot fires many
@@ -1004,11 +1363,16 @@ export const createGroupService = ({
     }
   }
 
-  async function translateOne({ groupId, turnId, lang, revision, text, source, mode }) {
+  // ---- per-language claim / commit / fail primitives -----------------------------------
+  //
+  // The three steps are SPLIT so a BATCH can claim every language first, spend ONE provider
+  // request on all of them, and then commit/fail each language independently. Their filters are
+  // exactly the ones the single-language path always used, so out-of-order revisions, a late
+  // live pass and a finalized turn can never downgrade one another.
+  async function claimTranslation({ groupId, turnId, lang, revision, mode }) {
     const gid = oid(groupId);
     const turns = await col("group_turns");
     const key = `${revision}:${mode}`;
-    const revisionPath = `translations.${lang}.revision`;
     // Dedup key: one translation per (language, revision, mode). A newer revision
     // (or the final pass) uses a different key, so neither is blocked; an older
     // live pass can never re-claim a key it already used.
@@ -1019,29 +1383,35 @@ export const createGroupService = ({
       { $set: { [`translations.${lang}.pendingKey`]: key, [`translations.${lang}.status`]: "pending", [`translations.${lang}.updatedAt`]: now() } },
       { returnDocument: "after" }
     );
-    if (!claim) return { lang, skipped: true };
+    return claim ? { groupId, turnId, lang, revision, mode, key } : null;
+  }
 
-    let out;
-    try {
-      out = await translate(text, source, lang, { mode });
-    } catch (error) {
-      // Isolated failure: only THIS language is marked failed; prior readable
-      // text (if any) is preserved and other languages are untouched. OUT-OF-ORDER: a late
-      // failure for an OLDER revision can never downgrade a newer completed translation.
-      const failed = await turns.findOneAndUpdate(
-        {
-          groupId: gid,
-          turnId,
-          isDeleted: { $ne: true },
-          [`translations.${lang}.pendingKey`]: key,
-          ...translationFailureFilter(revisionPath, revision),
-        },
-        { $set: { [`translations.${lang}.status`]: "failed", [`translations.${lang}.errorCode`]: (error && error.code) || "translate_error", [`translations.${lang}.updatedAt`]: now() } },
-        { returnDocument: "after" }
-      );
-      if (failed) emit(`group:${groupId}`, "groupTurn", publicTurn(failed));
-      return { lang, failed: true };
-    }
+  // Isolated failure: only THIS language is marked failed; prior readable text (if any) is
+  // preserved and other languages are untouched. OUT-OF-ORDER: a late failure for an OLDER
+  // revision can never downgrade a newer completed translation.
+  async function failTranslation({ groupId, turnId, lang, revision, key, error }) {
+    const gid = oid(groupId);
+    const turns = await col("group_turns");
+    const revisionPath = `translations.${lang}.revision`;
+    const failed = await turns.findOneAndUpdate(
+      {
+        groupId: gid,
+        turnId,
+        isDeleted: { $ne: true },
+        [`translations.${lang}.pendingKey`]: key,
+        ...translationFailureFilter(revisionPath, revision),
+      },
+      { $set: { [`translations.${lang}.status`]: "failed", [`translations.${lang}.errorCode`]: (error && error.code) || "translate_error", [`translations.${lang}.updatedAt`]: now() } },
+      { returnDocument: "after" }
+    );
+    if (failed) emit(`group:${groupId}`, "groupTurn", publicTurn(failed));
+    return Boolean(failed);
+  }
+
+  async function commitTranslation({ groupId, turnId, lang, revision, mode, key, text: translated }) {
+    const gid = oid(groupId);
+    const turns = await col("group_turns");
+    const revisionPath = `translations.${lang}.revision`;
     const committed = await turns.findOneAndUpdate(
       {
         groupId: gid,
@@ -1054,11 +1424,25 @@ export const createGroupService = ({
         // A live result never replaces an already-committed final one.
         ...(mode === "final" ? {} : notDowngradeFromFinalFilter(`translations.${lang}.mode`)),
       },
-      { $set: { [`translations.${lang}.text`]: out, [`translations.${lang}.revision`]: revision, [`translations.${lang}.mode`]: mode, [`translations.${lang}.status`]: "done", [`translations.${lang}.updatedAt`]: now() } },
+      { $set: { [`translations.${lang}.text`]: translated, [`translations.${lang}.revision`]: revision, [`translations.${lang}.mode`]: mode, [`translations.${lang}.status`]: "done", [`translations.${lang}.updatedAt`]: now() } },
       { returnDocument: "after" }
     );
     if (committed) emit(`group:${groupId}`, "groupTurn", publicTurn(committed));
-    return { lang, done: Boolean(committed) };
+    return Boolean(committed);
+  }
+
+  async function translateOne({ groupId, turnId, lang, revision, text, source, mode }) {
+    const claim = await claimTranslation({ groupId, turnId, lang, revision, mode });
+    if (!claim) return { lang, skipped: true };
+    let out;
+    try {
+      out = await translate(text, source, lang, { mode });
+    } catch (error) {
+      await failTranslation({ ...claim, error });
+      return { lang, failed: true };
+    }
+    const committed = await commitTranslation({ ...claim, text: out });
+    return { lang, done: committed };
   }
 
   async function scheduleTranslations({ groupId, turnId, revision, text, sourceLanguage, mode, onlyLanguages }) {
@@ -1111,7 +1495,42 @@ export const createGroupService = ({
       return { translated: langs, queued: true };
     }
 
-    // DIRECT MODE (default): translate inline. Each language runs independently
+    // DIRECT MODE (default). BATCHED when a batch translator is wired (production): every
+    // target language is claimed first, ONE provider request translates all of them, then each
+    // language is committed or failed INDEPENDENTLY (so one bad language never fails the rest).
+    if (typeof translateBatch === "function") {
+      const claims = [];
+      for (const lang of langs) {
+        const claim = await claimTranslation({ groupId, turnId, lang, revision, mode });
+        if (claim) claims.push(claim);
+      }
+      if (claims.length === 0) return { translated: [], skippedReason: "duplicate" };
+      const claimedLangs = claims.map((claim) => claim.lang);
+      let result;
+      try {
+        result = await translateBatch(text, source, claimedLangs, { mode });
+      } catch (error) {
+        // A REQUEST-level failure (transport/provider rejection): every claimed language is
+        // failed with the SAME classified code, never left stuck in "pending".
+        for (const claim of claims) await failTranslation({ ...claim, error });
+        return { translated: claimedLangs, failed: claimedLangs.length, batched: true };
+      }
+      let done = 0;
+      let failed = 0;
+      for (const claim of claims) {
+        const translated = result?.translations?.[claim.lang];
+        if (typeof translated === "string" && translated) {
+          if (await commitTranslation({ ...claim, text: translated })) done += 1;
+        } else {
+          const failure = result?.failures?.[claim.lang] || { code: "translate_error" };
+          await failTranslation({ ...claim, error: failure });
+          failed += 1;
+        }
+      }
+      return { translated: claimedLangs, done, failed, batched: true };
+    }
+
+    // PER-LANGUAGE fallback (no batch translator wired). Each language runs independently
     // (try/catch inside translateOne), so one failure never fails the others.
     await Promise.all(langs.map((lang) => translateOne({ groupId, turnId, lang, revision, text, source, mode })));
     return { translated: langs };
@@ -1119,19 +1538,45 @@ export const createGroupService = ({
 
 
   // ---- speaking turn lifecycle (server-authoritative) ----
+  //
+  // SHOW MODE: a turn is SPEAKER-SCOPED, not a single global floor.
+  //
+  // In a 50-person virtual show, several unmuted panelists can talk at the same time. Each of
+  // them opens their OWN turn (one document per speaker, keyed by `speakerId`), snapshots it and
+  // finalizes it independently. The group floor remains available as a MODERATION SPOTLIGHT
+  // (grant/transfer/end still work), but it no longer gates recording: a supplied `turnId` that
+  // is not the caller's floor turn is ignored and the server allocates an authoritative one.
+  //
+  // The legacy path is preserved exactly: when the caller DOES hold the floor and passes its
+  // turn id, the grant/start-deadline/lease semantics and the floor events are unchanged.
   async function startRecording({ actor, groupId, turnId, sessionId }) {
     turnId = toTurnId(turnId); // URL-path turn ids are strings; the stored id is a number
     await requireParticipation(groupId, actor);
     const gid = oid(groupId);
     const groups = await col("groups");
     const group = await groups.findOne({ _id: gid });
-    const floor = group?.floor;
-    if (!floor || String(floor.turnId) !== String(turnId) || String(floor.speakerId) !== String(actor._id)) {
-      throw new ApiError(403, "You do not hold the floor for this turn.");
+    // VOICE TURNS BELONG TO OFFICIAL MODE. In a pre-show lobby nobody is transcribed, so there is
+    // nothing to attribute a transcript to - and no speech-to-text or translation is started.
+    if (!officialModeOf(group)) {
+      throw new ApiError(409, "Voice turns are only recorded in Live Show mode.", {
+        code: "official_mode_required",
+      });
     }
+    // Prime the room-mode cache so the live snapshot path never re-reads the group document.
+    rememberOfficialMode(groupId, true);
+    const floor = group?.floor;
+    const holdsFloor =
+      Boolean(floor) &&
+      floor.turnId != null &&
+      String(floor.turnId) === String(turnId) &&
+      String(floor.speakerId) === String(actor._id);
+    // CONCURRENT SPEAKERS: no floor required. A client may send a stale/other turn id; the
+    // server always returns the id it actually opened.
+    if (!holdsFloor) turnId = await nextTurnId(groupId);
     const ts = now();
     // granted-but-not-started deadline: an expired grant cannot be started.
     if (
+      holdsFloor &&
       floor.state === FLOOR.GRANTED &&
       floor.grantDeadlineAt &&
       new Date(floor.grantDeadlineAt).getTime() < ts.getTime()
@@ -1144,27 +1589,35 @@ export const createGroupService = ({
     // recording actually starts, so renewing the lease (or re-claiming the same
     // session from another device) can never extend the turn.
     const limitMs = turnLimitOf(group);
-    const resuming = floor.state === FLOOR.RECORDING && floor.turnDeadlineAt;
+    const resuming = holdsFloor && floor.state === FLOOR.RECORDING && floor.turnDeadlineAt;
     const turnDeadlineAt =
       limitMs > TURN_LIMIT_OFF
         ? resuming
           ? new Date(floor.turnDeadlineAt)
           : new Date(ts.getTime() + limitMs)
         : null;
-    // One active recording session per turn, across devices.
-    let claimed = await groups.findOneAndUpdate(
-      { _id: gid, "floor.turnId": turnId, "floor.speakerId": actor._id, "floor.state": FLOOR.GRANTED },
-      { $set: { "floor.state": FLOOR.RECORDING, "floor.sessionId": sessionId, "floor.leaseExpiresAt": leaseExpiresAt, "floor.turnDeadlineAt": turnDeadlineAt, updatedAt: ts } },
-      { returnDocument: "after" }
-    );
-    if (!claimed) {
-      const cur = await groups.findOne({ _id: gid });
-      const alreadyMine =
-        cur?.floor?.state === FLOOR.RECORDING &&
-        String(cur.floor.turnId) === String(turnId) &&
-        cur.floor.sessionId === sessionId;
-      if (!alreadyMine) throw new ApiError(409, "This turn is already recording elsewhere.");
-      claimed = cur;
+    let claimed = null;
+    if (holdsFloor) {
+      // One active recording session per FLOOR turn, across devices.
+      claimed = await groups.findOneAndUpdate(
+        { _id: gid, "floor.turnId": turnId, "floor.speakerId": actor._id, "floor.state": FLOOR.GRANTED },
+        { $set: { "floor.state": FLOOR.RECORDING, "floor.sessionId": sessionId, "floor.leaseExpiresAt": leaseExpiresAt, "floor.turnDeadlineAt": turnDeadlineAt, updatedAt: ts } },
+        { returnDocument: "after" }
+      );
+      if (!claimed) {
+        const cur = await groups.findOne({ _id: gid });
+        const alreadyMine =
+          cur?.floor?.state === FLOOR.RECORDING &&
+          String(cur.floor.turnId) === String(turnId) &&
+          cur.floor.sessionId === sessionId;
+        if (!alreadyMine) throw new ApiError(409, "This turn is already recording elsewhere.");
+        claimed = cur;
+      }
+    } else {
+      // Speaker-scoped concurrency: nothing is claimed on the floor, so two panelists (or a
+      // panelist and a moderator) can record at the same time. `claimed.floor` stays the
+      // authoritative floor for the response/event below.
+      claimed = group;
     }
     const turns = await col("group_turns");
     const turn = await turns.findOneAndUpdate(
@@ -1174,6 +1627,9 @@ export const createGroupService = ({
           groupId: gid,
           turnId,
           speakerId: actor._id,
+          // A turn is ALWAYS attributed to its speaker, so a concurrent show can translate and
+          // render each voice independently (the chat renders one bubble per speaker).
+          kind: GROUP_MESSAGE_KIND.VOICE,
           speakerLanguage: (actor.language || "").trim().toLowerCase() || null,
           transcript: { originalText: "", revision: 0, transcriptRevision: 0 },
           translations: {},
@@ -1184,25 +1640,47 @@ export const createGroupService = ({
       },
       { upsert: true, returnDocument: "after" }
     );
-    emit(`group:${groupId}`, "groupFloor", { groupId: String(groupId), floor: publicFloor(claimed.floor), reason: "recording" });
+    // Only a FLOOR turn changes the floor; a concurrent speaker-scoped turn must never overwrite
+    // the moderator's spotlight with a "recording" floor event.
+    if (holdsFloor) {
+      emit(`group:${groupId}`, "groupFloor", { groupId: String(groupId), floor: publicFloor(claimed.floor), reason: "recording" });
+    }
     return { turn: publicTurn(turn), speakerLanguage: turn.speakerLanguage, floor: publicFloor(claimed.floor) };
   }
 
   // Explicit recording heartbeat. It is INDEPENDENT of transcript changes, so a
-  // brief silence is never mistaken for a disconnect. It renews ONLY the current
-  // authorized turn/session; revoked/removed/transferred members get 403.
+  // brief silence is never mistaken for a disconnect. It renews ONLY the speaker's OWN active
+  // turn/session (concurrent speakers each renew theirs); revoked/removed/transferred members
+  // and closed turns get 403.
   async function heartbeat({ actor, groupId, turnId, sessionId }) {
     turnId = toTurnId(turnId); // URL-path turn ids are strings; the stored id is a number
     await requireParticipation(groupId, actor);
-    // A heartbeat is the most frequent signal: use it to release an over-time turn,
-    // and refuse to renew a lease for a turn that just hit its duration cap.
-    if (await enforceTurnDeadline(groupId)) {
-      throw new ApiError(409, "The time limit for this turn has been reached.");
-    }
     const gid = oid(groupId);
     const ts = now();
+    // A heartbeat is the most frequent signal: use it to heal an over-time FLOOR turn lazily.
+    // It must never fail another speaker's concurrent turn, so the caller is only refused when
+    // the turn it is renewing is the one that just expired.
+    if (await enforceTurnDeadline(groupId)) {
+      const stillRecording = await (await col("group_turns")).findOne({
+        groupId: gid,
+        turnId,
+        speakerId: actor._id,
+        state: TURN_STATE.RECORDING,
+        sessionId,
+      });
+      if (!stillRecording) {
+        throw new ApiError(409, "The time limit for this turn has been reached.");
+      }
+    }
     const leaseExpiresAt = new Date(ts.getTime() + GROUP_HEARTBEAT_MS);
-    const renewed = await (await col("groups")).findOneAndUpdate(
+    const renewedTurn = await (await col("group_turns")).findOneAndUpdate(
+      { groupId: gid, turnId, speakerId: actor._id, state: TURN_STATE.RECORDING, sessionId, isDeleted: { $ne: true } },
+      { $set: { leaseExpiresAt, heartbeatAt: ts, updatedAt: ts } },
+      { returnDocument: "after" }
+    );
+    if (!renewedTurn) throw new ApiError(403, "This speaking turn is no longer active.");
+    // A turn that IS the moderator's floor keeps the floor lease alive too (legacy semantics).
+    await (await col("groups")).findOneAndUpdate(
       {
         _id: gid,
         "floor.turnId": turnId,
@@ -1213,38 +1691,41 @@ export const createGroupService = ({
       { $set: { "floor.leaseExpiresAt": leaseExpiresAt, updatedAt: ts } },
       { returnDocument: "after" }
     );
-    if (!renewed) throw new ApiError(403, "This speaking turn is no longer active.");
-    await (await col("group_turns")).findOneAndUpdate(
-      { groupId: gid, turnId, speakerId: actor._id, state: TURN_STATE.RECORDING, sessionId },
-      { $set: { leaseExpiresAt, heartbeatAt: ts, updatedAt: ts } },
-      { returnDocument: "after" }
-    );
     return { leaseExpiresAt };
   }
 
   async function snapshot({ actor, groupId, turnId, sessionId, revision, originalText }) {
     turnId = toTurnId(turnId); // URL-path turn ids are strings; the stored id is a number
     await requireParticipation(groupId, actor);
-    // Time-limit guard: an over-time turn is released BEFORE any content is written.
-    if (await enforceTurnDeadline(groupId)) {
-      throw new ApiError(409, "The time limit for this turn has been reached.");
-    }
     const gid = oid(groupId);
-    const text = String(originalText || "").slice(0, MAX_TRANSCRIPT);
-    // Revocation check: the floor must still be THIS turn, owned by THIS speaker,
-    // in RECORDING state, with THIS session. Disabling client buttons is not
-    // enough — every update is authorized here.
-    const floor = (await (await col("groups")).findOne({ _id: gid }))?.floor;
-    if (
-      !floor ||
-      String(floor.turnId) !== String(turnId) ||
-      String(floor.speakerId) !== String(actor._id) ||
-      floor.state !== FLOOR.RECORDING ||
-      floor.sessionId !== sessionId
-    ) {
-      throw new ApiError(403, "This speaking turn is no longer active.");
+    // Time-limit guard: an over-time FLOOR turn is released BEFORE any content is written. It
+    // never blocks a different speaker's concurrent turn.
+    if (await enforceTurnDeadline(groupId)) {
+      const stillRecording = await (await col("group_turns")).findOne({
+        groupId: gid,
+        turnId,
+        speakerId: actor._id,
+        state: TURN_STATE.RECORDING,
+        sessionId,
+      });
+      if (!stillRecording) {
+        throw new ApiError(409, "The time limit for this turn has been reached.");
+      }
     }
+    const text = String(originalText || "").slice(0, MAX_TRANSCRIPT);
+    // Revocation check: the TURN must still belong to THIS speaker, in RECORDING state, with
+    // THIS session. Concurrent speakers each own their own turn, so this is the authorization -
+    // no single floor is consulted (disabling client buttons is never enough).
     const turns = await col("group_turns");
+    const owned = await turns.findOne({
+      groupId: gid,
+      turnId,
+      speakerId: actor._id,
+      state: TURN_STATE.RECORDING,
+      sessionId,
+      isDeleted: { $ne: true },
+    });
+    if (!owned) throw new ApiError(403, "This speaking turn is no longer active.");
     const updated = await turns.findOneAndUpdate(
       {
         groupId: gid,
@@ -1265,8 +1746,8 @@ export const createGroupService = ({
       if (!existing) throw new ApiError(404, "Turn not found.");
       return { outcome: "idempotent", turn: publicTurn(existing) };
     }
-    // Activity also renews the floor lease (keeps a legitimately active speaker
-    // alive even between explicit heartbeats).
+    // Activity also renews the floor lease when this turn IS the floor's turn (keeps a
+    // legitimately active speaker alive even between explicit heartbeats).
     await (await col("groups")).findOneAndUpdate(
       { _id: gid, "floor.turnId": turnId, "floor.speakerId": actor._id, "floor.state": FLOOR.RECORDING, "floor.sessionId": sessionId },
       { $set: { "floor.leaseExpiresAt": new Date(now().getTime() + GROUP_HEARTBEAT_MS) } },
@@ -1281,7 +1762,9 @@ export const createGroupService = ({
     //    deduped per revision). BEST-EFFORT: a provider or DB failure must never suppress the
     //    native caption above, nor the enriched emit below - but it must never be SILENT either:
     //    a safe CODE is logged (never the transcript) so a broken provider or lookup is visible.
-    if (text.trim()) {
+    //
+    //    PRE-SHOW LOBBY: the native caption is still delivered, but NO provider call is made.
+    if (text.trim() && (await cachedOfficialMode(groupId))) {
       // A turn recorded before the speaker had a language (or before the field existed) has no
       // `speakerLanguage`; resolving it here is the difference between translating the rest of
       // the turn and never translating it at all.
@@ -1315,23 +1798,33 @@ export const createGroupService = ({
   async function finalizeTurn({ actor, groupId, turnId, sessionId, revision, originalText }) {
     turnId = toTurnId(turnId); // URL-path turn ids are strings; the stored id is a number
     await requireParticipation(groupId, actor);
-    // The cap wins over a late finalize: the turn was already finalized as over-time.
-    if (await enforceTurnDeadline(groupId)) {
-      throw new ApiError(409, "The time limit for this turn has been reached.");
-    }
     const gid = oid(groupId);
     const groups = await col("groups");
-    const floor = (await groups.findOne({ _id: gid }))?.floor;
-    const holds =
-      floor &&
-      String(floor.turnId) === String(turnId) &&
-      String(floor.speakerId) === String(actor._id) &&
-      (floor.state === FLOOR.RECORDING || floor.state === FLOOR.GRANTED) &&
-      (!floor.sessionId || floor.sessionId === sessionId);
-    if (!holds) throw new ApiError(403, "This speaking turn is no longer active.");
+    const turns = await col("group_turns");
+    // The cap wins over a late finalize for the FLOOR turn; a concurrent speaker's own turn is
+    // unaffected.
+    if (await enforceTurnDeadline(groupId)) {
+      const stillRecording = await turns.findOne({
+        groupId: gid,
+        turnId,
+        speakerId: actor._id,
+        state: TURN_STATE.RECORDING,
+      });
+      if (!stillRecording) {
+        throw new ApiError(409, "The time limit for this turn has been reached.");
+      }
+    }
+    // AUTHORIZATION is the TURN itself: it must belong to this speaker and this session. The
+    // floor is no longer required (concurrent speakers each close their own turn).
+    const owned = await turns.findOne({
+      groupId: gid,
+      turnId,
+      speakerId: actor._id,
+      ...(sessionId ? { sessionId } : {}),
+    });
+    if (!owned) throw new ApiError(403, "This speaking turn is no longer active.");
 
     const text = String(originalText || "").slice(0, MAX_TRANSCRIPT);
-    const turns = await col("group_turns");
     const finalized = await turns.findOneAndUpdate(
       { groupId: gid, turnId, speakerId: actor._id, state: TURN_STATE.RECORDING, isDeleted: { $ne: true } },
       { $set: { state: TURN_STATE.FINAL, "transcript.originalText": text, "transcript.transcriptRevision": revision, "transcript.revision": revision, finalizedAt: now(), updatedAt: now() } },
@@ -1342,7 +1835,9 @@ export const createGroupService = ({
       if (existing) return { outcome: "idempotent_final", turn: publicTurn(existing) };
       throw new ApiError(404, "Turn not found.");
     }
-    await groups.findOneAndUpdate(
+    // Release the moderator's floor ONLY when the finalized turn was the floor's turn; a
+    // concurrent panelist finishing must never clear someone else's spotlight.
+    const releasedFloor = await groups.findOneAndUpdate(
       { _id: gid, "floor.turnId": turnId },
       { $set: { floor: { turnId: null, speakerId: null, state: FLOOR.ENDED, grantedBy: null, grantedAt: null, sessionId: null }, updatedAt: now() } },
       { returnDocument: "after" }
@@ -1350,40 +1845,58 @@ export const createGroupService = ({
     await (await col("group_hands")).deleteOne({ groupId: gid, userId: actor._id });
     // The FINAL pass must be complete before the turn is emitted, so the payload every listener
     // receives already carries the text in their language - including for a turn whose source
-    // language had to be resolved (see resolveSourceLanguage).
-    if (text.trim()) {
+    // language had to be resolved (see resolveSourceLanguage). A lobby never spends on it.
+    if (text.trim() && (await cachedOfficialMode(groupId))) {
       const sourceLanguage = await resolveSourceLanguage({ turn: finalized, actor });
       await scheduleTranslations({ groupId, turnId, revision, text, sourceLanguage, mode: "final" });
     }
     const fresh = await turns.findOne({ groupId: gid, turnId });
-    emit(`group:${groupId}`, "groupFloor", { groupId: String(groupId), reason: "finalized" });
+    // A speaker-scoped turn closing is NOT a floor change: emitting `groupFloor` for it would
+    // make every other client re-evaluate a floor that never moved (and, in the old wiring,
+    // force-mute a concurrent speaker). Only the floor's own turn announces a floor release.
+    if (releasedFloor) {
+      emit(`group:${groupId}`, "groupFloor", {
+        groupId: String(groupId),
+        floor: publicFloor(releasedFloor.floor),
+        reason: "finalized",
+      });
+    }
     emit(`group:${groupId}`, "groupTurn", publicTurn(fresh));
     return { outcome: "final", turn: publicTurn(fresh) };
   }
 
   async function interruptTurn({ actor, groupId, turnId }) {
     turnId = toTurnId(turnId); // URL-path turn ids are strings; the stored id is a number
+    await requireParticipation(groupId, actor);
     const gid = oid(groupId);
+    const turns = await col("group_turns");
+    // The TURN decides who may end it: its speaker, or a moderator. A concurrent speaker can
+    // therefore never be interrupted by another panelist.
+    const turn = await turns.findOne({ groupId: gid, turnId });
+    if (!turn) throw new ApiError(404, "Turn not found.");
     const membership = await getMembership(gid, actor._id);
-    const group = await (await col("groups")).findOne({ _id: gid });
-    const isSpeaker = group?.floor?.speakerId && String(group.floor.speakerId) === String(actor._id);
+    const isSpeaker = String(turn.speakerId) === String(actor._id);
     const rank = privilegeRank({ user: actor, membership });
     if (!isSpeaker && !canActAsGroupAdmin({ actorRank: rank })) {
       throw new ApiError(403, "You cannot end this turn.");
     }
-    await (await col("groups")).findOneAndUpdate(
+    const released = await (await col("groups")).findOneAndUpdate(
       { _id: gid, "floor.turnId": turnId },
       { $set: { floor: { turnId: null, speakerId: null, state: FLOOR.ENDED, grantedBy: null, grantedAt: null, sessionId: null, grantDeadlineAt: null, leaseExpiresAt: null }, updatedAt: now() } },
       { returnDocument: "after" }
     );
     const finalized = await finalizeTurnInternal({ groupId, turnId, reason: "interrupted" });
-    emit(`group:${groupId}`, "groupFloor", { groupId: String(groupId), reason: "interrupted" });
+    emit(`group:${groupId}`, "groupFloor", {
+      groupId: String(groupId),
+      floor: publicFloor(released?.floor),
+      reason: "interrupted",
+    });
     return finalized;
   }
 
 
   // ---- history ----
-  // ---- typed messages (FLOOR-GATED) --------------------------------------------
+  // ---- typed messages (member-gated, translated like a spoken turn) -----------------------
   // A typed message is a FINAL `group_turns` document, so it shares the room's ONE
   // transport with speaking turns: per-reader-language translations, the `groupTurn`
   // realtime event, the (updatedAt, _id) catch-up cursor and the membership rules. It
@@ -1396,13 +1909,12 @@ export const createGroupService = ({
     return text;
   };
 
-  // SENDING REQUIRES THE FLOOR (see requireFloorHolder).
+  // SENDING requires active participation (membership). The floor is a moderation spotlight, not
+  // a posting lock: a 50-person show needs its chat to work while several people speak.
   async function sendGroupText({ actor, groupId, originalText }) {
     await requireParticipation(groupId, actor);
-    // Lazy expiry FIRST: an over-time turn releases the floor before this post is judged,
-    // so the release and the refusal can never contradict each other.
+    // Lazy expiry FIRST: an over-time floor turn is released before this post is judged.
     await enforceTurnDeadline(groupId);
-    await requireFloorHolder(groupId, actor);
     const text = normalizeMessageText(originalText);
 
     const gid = toObjectId(groupId);
@@ -1428,15 +1940,22 @@ export const createGroupService = ({
     // Translate for the room's active languages (queue-aware: queue mode persists durable
     // intents and never calls a provider from the request path). The ACTOR's language is the
     // fallback when the stored speaker language is missing.
-    const messageSource = doc.speakerLanguage || String(actor?.language || "").trim().toLowerCase();
-    await scheduleTranslations({
-      groupId,
-      turnId,
-      revision: 0,
-      text,
-      sourceLanguage: messageSource,
-      mode: "final",
-    });
+    //
+    // PRE-SHOW LOBBY (`officialMode === false`) spends NOTHING on translation: the message is
+    // stored and delivered in its original language, and the mode flip translates nothing
+    // retroactively. This is what makes a casual lobby free.
+    const groupNow = await (await col("groups")).findOne({ _id: gid });
+    if (officialModeOf(groupNow)) {
+      const messageSource = doc.speakerLanguage || String(actor?.language || "").trim().toLowerCase();
+      await scheduleTranslations({
+        groupId,
+        turnId,
+        revision: 0,
+        text,
+        sourceLanguage: messageSource,
+        mode: "final",
+      });
+    }
     const fresh =
       (await turns.findOne({ _id: res.insertedId })) ?? { ...doc, _id: res.insertedId };
     emit(`group:${groupId}`, "groupTurn", publicTurn(fresh));
@@ -1487,16 +2006,20 @@ export const createGroupService = ({
     );
     if (!updated) throw new ApiError(409, "This message changed before your edit was applied.");
     // The NEW revision re-translates (the dedup key is per revision), so every reader
-    // language catches up with the edited words instead of showing the old ones.
-    const editSource = updated.speakerLanguage || String(actor?.language || "").trim().toLowerCase();
-    await scheduleTranslations({
-      groupId,
-      turnId,
-      revision,
-      text,
-      sourceLanguage: editSource,
-      mode: "final",
-    });
+    // language catches up with the edited words instead of showing the old ones. A PRE-SHOW
+    // LOBBY spends nothing: the edited text is delivered in its original language.
+    const groupNow = await (await col("groups")).findOne({ _id: gid });
+    if (officialModeOf(groupNow)) {
+      const editSource = updated.speakerLanguage || String(actor?.language || "").trim().toLowerCase();
+      await scheduleTranslations({
+        groupId,
+        turnId,
+        revision,
+        text,
+        sourceLanguage: editSource,
+        mode: "final",
+      });
+    }
     const fresh = (await turns.findOne({ _id: existing._id })) ?? updated;
     emit(`group:${groupId}`, "groupTurn", publicTurn(fresh));
     return { turn: publicTurn(fresh) };
@@ -1552,14 +2075,13 @@ export const createGroupService = ({
     return { turn: publicTurn(updated), alreadyDeleted: false };
   }
 
-  // IMAGE SENDING also requires the floor. The file is validated by CONTENT (magic bytes,
+  // IMAGE SENDING also requires participation. The file is validated by CONTENT (magic bytes,
   // never the declared type or filename), uploaded to the same `kki/messages` folder as a
   // DM image, and only then linked to a turn; a failed insert destroys EXACTLY the asset
   // this call created.
   async function sendGroupImage({ actor, groupId, file, clientId = null }) {
     await requireParticipation(groupId, actor);
     await enforceTurnDeadline(groupId);
-    await requireFloorHolder(groupId, actor);
 
     if (typeof uploadImage !== "function") {
       throw new ApiError(500, "Image storage is not configured.");
@@ -1699,35 +2221,80 @@ export const createGroupService = ({
 
   // Bounded, deduplicated generation of a newly-needed HISTORY language. Never
   // translates unbounded history automatically.
+  //
+  // It also REMEMBERS the choice: the language is stored on the member's membership document,
+  // which is exactly where `activeMemberLanguages` reads it back from. Without that write a
+  // reader could switch the room to Bengali and still contribute NO target language, so an
+  // English turn (in a room of English profiles) had nothing to translate into.
   async function generateHistoryLanguage({ actor, groupId, language, limit = 20 }) {
     await requireGroupAccess(groupId, actor);
     const gid = oid(groupId);
     const lang = String(language || "").trim().toLowerCase();
     if (!lang) throw new ApiError(400, "A target language is required.");
+
+    // 1) PERSIST THE CHOICE - in TWO places, because a participant is not always a member:
+    //    a. `groups.groupLanguagePrefs[userId]`: the authoritative per-user preference. A SYSTEM
+    //       ADMIN joins a room without a `group_members` row (requireParticipation), so a
+    //       membership-only write matched 0 documents and the choice silently disappeared - which
+    //       is exactly why a Bengali admin still saw "nothing to translate" after a successful
+    //       backfill.
+    //    b. `group_members.historyLanguage`: mirrored when the caller IS a member, so existing
+    //       data/readers keep working unchanged.
+    const prefKey = String(actor?._id ?? "");
+    let savedOnGroup = false;
+    let savedOnMembership = false;
+    if (prefKey) {
+      const groups = await col("groups");
+      const stored = await groups.updateOne(
+        { _id: gid },
+        { $set: { [`groupLanguagePrefs.${prefKey}`]: lang, updatedAt: now() } }
+      );
+      savedOnGroup = (stored?.matchedCount ?? 0) > 0;
+
+      const memberships = await col("group_members");
+      const mirrored = await memberships.updateOne(
+        // Both id forms: legacy rows store the group id (and sometimes the user id) as strings.
+        { groupId: { $in: [gid, String(groupId)] }, userId: oid(actor._id), status: "active" },
+        { $set: { historyLanguage: lang, historyLanguageAt: now() } }
+      );
+      savedOnMembership = (mirrored?.matchedCount ?? 0) > 0;
+      // Deliberately NOT touching `users.language`: that is the member's PROFILE language and it
+      // governs every other room and DM. A room-specific choice must stay room-specific.
+    }
+
+    // The room's target-language SET just changed: the very next live snapshot must see it,
+    // without waiting for the cache TTL (that is what makes a 1-tap language switch instant).
+    invalidateLanguageCache(groupId);
+
+    // 2) Backfill recent FINAL turns AND the turn being recorded right now, so a reader who
+    //    switches mid-turn sees the current caption in their language immediately. The active
+    //    turn is written as `live` (never `final`), because a `final` marker would block the
+    //    next live snapshot from updating it (notDowngradeFromFinalFilter).
     const turns = await col("group_turns");
     const candidates = await turns
-      .find({ groupId: gid, state: TURN_STATE.FINAL })
+      .find({ groupId: gid, state: { $in: [TURN_STATE.FINAL, TURN_STATE.RECORDING] } })
       .sort({ turnId: -1 })
       .toArray();
+    const budget = Math.max(1, Math.min(Number(limit) || 20, 50));
     let generated = 0;
     for (const turn of candidates) {
-      if (generated >= Math.max(1, Math.min(limit, 50))) break;
+      if (generated >= budget) break;
       if (!turn.speakerLanguage || !turn.transcript?.originalText) continue;
       const existing = turn.translations?.[lang];
       if (existing && existing.status === "done") continue;
-      if (lang === (turn.speakerLanguage || "").toLowerCase()) continue;
+      if (lang === String(turn.speakerLanguage).toLowerCase()) continue;
       await scheduleTranslations({
         groupId,
         turnId: turn.turnId,
         revision: turn.transcript.transcriptRevision ?? turn.transcript.revision ?? 0,
         text: turn.transcript.originalText,
         sourceLanguage: turn.speakerLanguage,
-        mode: "final",
+        mode: turn.state === TURN_STATE.RECORDING ? "live" : "final",
         onlyLanguages: [lang],
       });
       generated++;
     }
-    return { language: lang, generated };
+    return { language: lang, generated, saved: savedOnGroup || savedOnMembership, savedOnGroup, savedOnMembership };
   }
 
   return {
@@ -1743,6 +2310,8 @@ export const createGroupService = ({
     requireParticipation,
     requireGroupAccess,
     requireGroupAdmin,
+    // System admins are registered as active members on first contact (idempotent).
+    ensureSystemAdminMembership,
     requestJoin,
     listJoinRequests,
     decideJoinRequest,
@@ -1754,6 +2323,10 @@ export const createGroupService = ({
     lowerHandOf,
     clearHands,
     setTurnLimit,
+    // Official dialogue <-> open call (moderator only).
+    setOfficialMode,
+    // Moderator: revoke/close every guest microphone in one tap.
+    muteAllGuests,
     listHands,
     // Typed (floor-gated) messaging: send text/image, edit my own text, delete.
     sendGroupText,
@@ -1773,6 +2346,12 @@ export const createGroupService = ({
     listTurnsSince,
     generateHistoryLanguage,
     activeMemberLanguages,
+    // Room target-language cache introspection (tests + ops): a HIT proves the 50-person live
+    // path did not re-scan the database.
+    languageCacheStats: () => ({ ...languageCacheStats, size: languageCache.size }),
+    invalidateLanguageCache,
+    // Room-mode cache introspection (tests + ops).
+    officialModeCacheStats: () => ({ ...officialModeCacheStats, size: officialModeCache.size }),
   };
 };
 

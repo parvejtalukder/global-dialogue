@@ -5,12 +5,13 @@
 // renderer (this repo has none), in the same style as groupActions.js / groupNav.js /
 // groupReducer.js.
 //
-// Server contract: POST /api/groups/[id]/history-language with { language, limit }
-// generates the MISSING per-language translations for the newest FINAL turns
-// (bounded, deduped and rate-limited server-side) and answers { language, generated }.
-// It does NOT return turns, so the caller refreshes the transcript with a MERGE
-// (never a replace): realtime turns, the other languages already in state, and the
-// reconnect cursor (derived from the newest turn) must all survive a backfill.
+// Server contract: POST /api/groups/[id]/history-language with { language, limit } does TWO
+// things: it RECORDS the member's reading language for this room
+// (`group_members.historyLanguage`, which is what makes FUTURE turns translate into it) and it
+// generates the MISSING per-language translations for the newest turns. It answers
+// { language, generated, saved }. It does NOT return turns, so the caller refreshes the
+// transcript with a MERGE (never a replace): realtime turns, the other languages already held in
+// state, and the reconnect cursor (derived from the newest turn) must all survive a backfill.
 //
 // Preparing a language can never bypass moderation: it only requests TRANSLATIONS of
 // turns that were already accepted through the speaking floor, and `admin` write
@@ -54,11 +55,10 @@ export const shouldRequestHistory = ({ groupId, language, previous } = {}) =>
   Boolean(normalizeLanguage(language)) &&
   normalizeLanguage(language) !== normalizeLanguage(previous);
 
-// Is there anything a backfill could actually prepare? ONLY finalized turns are
-// catalysed (a LIVE turn gets its own pass when it finalizes), so a fresh room, an
-// empty one, or one where nobody has finished speaking yet has nothing to prepare.
-// Asking anyway would spend the server's strict `history` rate limit (5/min) on a
-// guaranteed no-op, which is what turns opening a new room into a 429.
+// Is there anything a backfill could actually prepare? ONLY turns that already carry text are
+// catalysed, so a fresh or empty room has nothing to prepare. The REQUEST is still sent when the
+// language changes — it records the member's choice for the room — but a single call is then
+// enough, so this helper decides whether to page through older history.
 export const hasHistoryToPrepare = ({ turns } = {}) =>
   Array.isArray(turns) && turns.some((turn) => turn?.state === "final");
 

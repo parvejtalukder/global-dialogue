@@ -6,6 +6,7 @@ import {
   MEETING_PAGE_SIZE,
   MEETING_WINDOW_MAX,
   buildMeetingWindow,
+  meetingShellLayout,
 } from "../../src/lib/client/meeting.js";
 
 const fiftyFive = Array.from({ length: 55 }, (_, index) => ({ identity: `user-${index}` }));
@@ -89,4 +90,30 @@ test("a single participant still renders one tile and one page", () => {
   assert.equal(windowed.pageCount, 1);
   assert.equal(windowed.hasNext, false);
   assert.equal(windowed.hiddenCount, 0);
+});
+
+// ---- SHOW SHELL (meeting open = Caption Board only, no text chat/composer) ---------------
+test("an OPEN meeting renders the stage + full-height Caption Board and NO text chat", () => {
+  assert.deepEqual(meetingShellLayout({ meetingOpen: true }), {
+    meetingOpen: true,
+    stageVisible: true,
+    // `flex-1 min-h-0`: the board owns the whole rail / the space under the stage.
+    captionBoardExpanded: true,
+    // The text timeline and composer are unmounted, so a phone cannot pop the keyboard.
+    chatVisible: false,
+    composerVisible: false,
+  });
+});
+
+test("a CLOSED meeting restores the group chat timeline and composer", () => {
+  assert.deepEqual(meetingShellLayout({ meetingOpen: false }), {
+    meetingOpen: false,
+    stageVisible: false,
+    captionBoardExpanded: false,
+    chatVisible: true,
+    composerVisible: true,
+  });
+  // The default (no argument) is the normal chat room.
+  assert.equal(meetingShellLayout().chatVisible, true);
+  assert.equal(meetingShellLayout().captionBoardExpanded, false);
 });

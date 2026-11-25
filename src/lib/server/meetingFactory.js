@@ -9,7 +9,7 @@ import { getIO } from "./socket.js";
 import { createMeetingService } from "./meeting.js";
 import { groupService } from "./groupsFactory.js";
 import { mintParticipantToken, readLivekitConfig } from "./livekitToken.js";
-import { deleteRoom, listParticipants, removeParticipant } from "./livekitAdmin.js";
+import { deleteRoom, listParticipants, removeParticipant, updateParticipant } from "./livekitAdmin.js";
 
 export const meetingService = () =>
   createMeetingService({
@@ -21,6 +21,8 @@ export const meetingService = () =>
     // Token minting is local (HS256); no provider round-trip and no server SDK.
     issueToken: (args) => mintParticipantToken(args),
     removeParticipant,
+    // Official mode: narrow/restore a participant's publish sources at the SFU.
+    updateParticipantPermissions: updateParticipant,
     deleteRoom,
     listParticipants,
     readConfig: readLivekitConfig,

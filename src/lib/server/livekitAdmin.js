@@ -66,6 +66,25 @@ export const removeParticipant = async ({ room, identity }) => {
 // Delete the room itself: everyone is disconnected at once (used by "End meeting").
 export const deleteRoom = async ({ room }) => postTwirp({ method: "DeleteRoom", body: { room } });
 
+// Set a participant's PUBLISH PERMISSIONS at the SFU (used by Official mode).
+//
+// `sources` is the LiveKit `canPublishSources` list: `["camera"]` revokes the microphone,
+// `["camera","microphone"]` restores it. Applied through `UpdateParticipant`, so no token
+// refresh and no reconnect is needed - the participant simply cannot publish the mic.
+export const updateParticipant = async ({ room, identity, sources }) => {
+  if (!identity) return { ok: false, reason: "missing_identity" };
+  const permission = {
+    canPublish: true,
+    canSubscribe: true,
+    canPublishData: true,
+    ...(Array.isArray(sources) && sources.length ? { canPublishSources: sources.map(String) } : {}),
+  };
+  return postTwirp({
+    method: "UpdateParticipant",
+    body: { room, identity: String(identity), permission },
+  });
+};
+
 // Read the participants currently in the room (metadata is used for the roster fallback).
 export const listParticipants = async ({ room }) => {
   const cfg = readLivekitConfig();

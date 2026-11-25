@@ -11,6 +11,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Captions,
   ChevronLeft,
   ChevronRight,
   LoaderCircle,
@@ -18,9 +19,13 @@ import {
   MicOff,
   PhoneOff,
   Pin,
+  Radio,
+  ShieldCheck,
+  ShieldOff,
   Users,
   Video,
   VideoOff,
+  VolumeX,
   X,
 } from "lucide-react";
 import useGroupMeeting from "@/hooks/useGroupMeeting";
@@ -31,8 +36,9 @@ import {
   UNIFIED_MIC_START_TIMEOUT_MS,
   buildSpotlightLayout,
   isSpeakingParticipant,
-  liveCaption,
   meetingStatusLabel,
+  officialModeLabel,
+  officialModeNotice,
   participantInitials,
   rankMeetingParticipants,
   reconcileUnifiedMic,
@@ -232,17 +238,24 @@ const MeetingPanel = ({
   groupName = "",
   members = [],
   floorSpeakerId = null,
+  // The room's host (a group admin), used only as a SILENT-ROOM spotlight fallback.
+  hostSpeakerId = null,
   currentUserId = "",
   isAdmin = false,
   canSpeak = false,
-  // The unified mic drives BOTH LiveKit audio and the group's transcription pipeline, so the
-  // panel needs the transcription state and its two controls.
+  // Unified mic: audio publishing + (in Live Show mode) live transcription.
   speaking = false,
   onStart,
   onStop,
-  // Live captions: the same `group_turns` the chat renders.
-  turns = [],
-  readerLanguage = "",
+  // SHOW MODE: `true` = Live Show (transcribed + translated), `false` = pre-show lobby.
+  officialMode = true,
+  // Host-driven "mute all guests" stamp (increments on every broadcast).
+  muteAllAt = 0,
+  // Moderator actions (server re-authorizes each one).
+  onToggleOfficialMode,
+  officialBusy = false,
+  onMuteAll,
+  muteAllBusy = false,
   onMeetingConnectedChange,
   onClose,
 }) => {
@@ -252,9 +265,10 @@ const MeetingPanel = ({
     canSpeak,
     currentUserId,
     floorSpeakerId,
+    officialMode,
   });
   const { leave } = meeting;
-  const micPlan = resolveUnifiedMic({ canSpeak, micOn: meeting.micEnabled });
+  const micPlan = resolveUnifiedMic({ participant: true, micOn: meeting.micEnabled, officialMode });
   const micOn = Boolean(micPlan.on);
   const micLive = micOn && Boolean(speaking);
   const [bubblePage, setBubblePage] = useState(0);
@@ -304,6 +318,7 @@ const MeetingPanel = ({
         participants,
         activeSpeakerIds: meeting.activeSpeakerIds,
         floorSpeakerId,
+        hostSpeakerId,
         currentUserId,
         pinnedId: spotlightId,
         pageSize: bubblePageSize,
@@ -313,6 +328,7 @@ const MeetingPanel = ({
       participants,
       meeting.activeSpeakerIds,
       floorSpeakerId,
+      hostSpeakerId,
       currentUserId,
       spotlightId,
       bubblePageSize,
@@ -356,31 +372,17 @@ const MeetingPanel = ({
     }
   }, [confirmEnd, groupId, leave]);
 
-  // LIVE CAPTIONS: the floor holder's newest recording turn, translated when available.
-  // The chat renders the same turn; this mirrors it next to the video.
-  const caption = useMemo(
-    () => liveCaption({ turns, readerLanguage, floorSpeakerId }),
-    [turns, readerLanguage, floorSpeakerId]
-  );
-  const captionSpeaker = useMemo(() => {
-    if (!caption) return "";
-    const found = participants.find((participant) => participant.identity === caption.speakerId);
-    return found?.name || "Speaker";
-  }, [caption, participants]);
+  // NO CAPTION OVERLAY ON THE STAGE. Live captions live in the right rail's Caption Board
+  // (desktop) / below the stage (mobile), so the video is never obstructed.
 
   // ---- unified mic internals ----------------------------------------------------------
-  // Refs mirror the async-visible state so a Socket.IO `groupFloor` arriving mid-toggle can
-  // never be read stale (props update the refs on every change).
-  const canSpeakRef = useRef(canSpeak);
+  // Refs mirror the async-visible state so a Socket.IO event arriving mid-toggle can never be
+  // read stale (props update the refs on every change).
   const speakingRef = useRef(speaking);
   const startingRef = useRef(false);
   const ownsMicRef = useRef(false);
   const startTimerRef = useRef(null);
   const mountedRef = useRef(true);
-
-  useEffect(() => {
-    canSpeakRef.current = canSpeak;
-  }, [canSpeak]);
 
   useEffect(() => {
     speakingRef.current = speaking;
@@ -419,18 +421,17 @@ const MeetingPanel = ({
   const toggleUnifiedMic = useCallback(async () => {
     if (!meeting.connected) return;
 
-    // STOP TOGETHER: finalize the transcript first, but ALWAYS close the mic afterwards.
+    // STOP. In Live Show mode the transcript is finalized first; the mic ALWAYS closes.
     if (meeting.micEnabled) {
       try {
-        await Promise.resolve(onStop?.());
+        if (officialMode) await Promise.resolve(onStop?.());
       } finally {
         await closeMicNow();
       }
       return;
     }
 
-    // START TOGETHER. `starting` is raised BEFORE the publish so the reconciler cannot treat
-    // the (micOn && !speaking) window as an abandoned start.
+    // START: publish the microphone.
     startingRef.current = true;
     const published = await meeting.requestMic(true);
     if (!mountedRef.current) {
@@ -438,14 +439,14 @@ const MeetingPanel = ({
       return;
     }
     if (!published) {
-      startingRef.current = false; // refused (no floor) — requestMic already reported why
+      startingRef.current = false; // refused (device/permission) — reported by the hook
       return;
     }
     ownsMicRef.current = true;
 
-    // The floor can be released while the publish is in flight (async `groupFloor`).
-    if (!canSpeakRef.current) {
-      await closeMicNow();
+    // PRE-SHOW LOBBY: audio only. No recognizer, no turn, no translation cost.
+    if (!officialMode) {
+      startingRef.current = false;
       return;
     }
 
@@ -467,16 +468,7 @@ const MeetingPanel = ({
       return;
     }
     if (!mountedRef.current) return;
-
-    // The floor may ALSO have been released while the recognizer was starting.
-    if (!canSpeakRef.current) {
-      try {
-        await Promise.resolve(onStop?.());
-      } finally {
-        await closeMicNow();
-      }
-    }
-  }, [closeMicNow, meeting, onStart, onStop]);
+  }, [closeMicNow, meeting, officialMode, onStart, onStop]);
 
   // Tell the group footer that the meeting owns the mic, so it retires its duplicate button.
   useEffect(() => {
@@ -495,20 +487,21 @@ const MeetingPanel = ({
     }
   }, [meeting.connected, speaking, onStop]);
 
-  // CONTINUOUS RECONCILIATION — the invariant is ONE mic = ONE switch. Whatever happens
-  // underneath (floor released over Socket.IO, the device track ending, an abandoned start),
-  // this closes the gap instead of leaving audio live without captions or the reverse.
+  // CONTINUOUS RECONCILIATION — the invariant is ONE mic = ONE switch in LIVE SHOW mode.
+  // Whatever happens underneath (the device track ending, an abandoned start), this closes the
+  // gap instead of leaving audio live without captions or the reverse. A pre-show lobby has no
+  // captions, so the reconciliation does not apply there.
   const liveConnected = meeting.connected;
   const liveMicEnabled = meeting.micEnabled;
   const requestMicState = meeting.requestMic;
   useEffect(() => {
-    if (!liveConnected) return;
+    if (!liveConnected || officialMode === false) return;
     const { closeMic, stopTranscription } = reconcileUnifiedMic({
-      canSpeak,
       micOn: liveMicEnabled,
       speaking,
       starting: startingRef.current,
       ownsMic: ownsMicRef.current,
+      officialMode,
     });
     if (closeMic) {
       startingRef.current = false;
@@ -523,7 +516,20 @@ const MeetingPanel = ({
       startingRef.current = false;
       void Promise.resolve(onStop?.());
     }
-  }, [canSpeak, liveConnected, liveMicEnabled, speaking, requestMicState, onStop]);
+  }, [officialMode, liveConnected, liveMicEnabled, speaking, requestMicState, onStop]);
+
+  // HOST "MUTE ALL GUESTS": close the local microphone (and its turn) immediately. The server
+  // already revoked guest publish permissions at the SFU; this keeps the UI truthful, and the
+  // hosts/admins keep their own microphone.
+  const liveMuteAllAt = muteAllAt;
+  useEffect(() => {
+    if (!liveMuteAllAt) return;
+    if (isAdmin) return;
+    if (speaking) void Promise.resolve(onStop?.());
+    void meeting.forceMute();
+    // `meeting` is a new object each render; the stamp and the two callbacks are the real inputs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [liveMuteAllAt, isAdmin]);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-white">
@@ -532,14 +538,51 @@ const MeetingPanel = ({
           <Video className="h-4 w-4" aria-hidden="true" />
         </span>
         <div className="min-w-0 flex-1">
-          <p className="truncate text-sm font-bold text-slate-900">Video meeting</p>
-          <p className="truncate text-[11px] text-slate-400">
-            {groupName || "Global Dialogue"} ·{" "}
-            {meeting.connected
-              ? `${meeting.participantCount} joined`
-              : meetingStatusLabel(meeting.status)}
+          <p className="flex items-center gap-1.5 text-sm font-bold text-slate-900">
+            <span className="truncate">Virtual Show</span>
+            {meeting.connected && (
+              <span className="flex shrink-0 items-center gap-1 rounded-full bg-rose-50 px-1.5 py-0.5 text-[9px] font-bold uppercase text-rose-600">
+                <Radio className="h-2.5 w-2.5 animate-pulse" aria-hidden="true" />
+                Live
+              </span>
+            )}
+          </p>
+          <p className="flex items-center gap-1 truncate text-[11px] text-slate-400">
+            <span className="truncate">
+              {groupName || "Global Dialogue"} ·{" "}
+              {meeting.connected
+                ? `${meeting.participantCount} joined`
+                : meetingStatusLabel(meeting.status)}
+            </span>
+            <span className="shrink-0">·</span>
+            <span
+              className={`flex shrink-0 items-center gap-0.5 font-semibold ${
+                officialMode ? "text-emerald-600" : "text-slate-500"
+              }`}
+            >
+              <Captions className="h-3 w-3" aria-hidden="true" />
+              {officialMode ? "Translated" : "Lobby"}
+            </span>
           </p>
         </div>
+        {isAdmin && (
+          <button
+            type="button"
+            onClick={() => void endMeetingForAll()}
+            disabled={ending}
+            aria-label={confirmEnd ? "Confirm end the show for everyone" : "End the show for everyone"}
+            title={confirmEnd ? "Tap again to confirm" : "End for everyone"}
+            className={`flex h-9 w-9 items-center justify-center rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-300 ${
+              confirmEnd ? "bg-rose-600 text-white" : "text-slate-500 hover:bg-rose-50 hover:text-rose-600"
+            }`}
+          >
+            {ending ? (
+              <LoaderCircle className="h-4 w-4 animate-spin" aria-hidden="true" />
+            ) : (
+              <PhoneOff className="h-4 w-4" aria-hidden="true" />
+            )}
+          </button>
+        )}
         <button
           type="button"
           onClick={() => setShowRoster((value) => !value)}
@@ -578,10 +621,24 @@ const MeetingPanel = ({
               <span className="flex h-14 w-14 items-center justify-center rounded-2xl bg-amber-50 text-amber-600">
                 <Video className="h-6 w-6" aria-hidden="true" />
               </span>
-              <h3 className="text-sm font-bold text-slate-900">Join the video call</h3>
+              <h3 className="text-sm font-bold text-slate-900">Join the virtual show</h3>
               <p className="max-w-xs text-xs leading-5 text-slate-500">
-                Everyone can watch and listen. Your microphone stays muted until you hold the
-                floor.
+                Everyone can watch and listen. Your microphone starts muted and is yours to
+                unmute{officialMode ? " - your voice is translated automatically." : "."}
+              </p>
+              <p
+                className={`flex max-w-xs items-start gap-1 rounded-xl px-2.5 py-1.5 text-[11px] leading-4 ${
+                  officialMode
+                    ? "bg-emerald-50 text-emerald-700"
+                    : "bg-amber-50 text-amber-700"
+                }`}
+              >
+                {officialMode ? (
+                  <Captions className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
+                ) : (
+                  <ShieldOff className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
+                )}
+                {officialModeNotice({ officialMode })}
               </p>
               {meeting.error && (
                 <p className="text-xs text-rose-600" role="alert">
@@ -606,26 +663,8 @@ const MeetingPanel = ({
         </div>
       ) : (
         <>
-          {/* FLOOR + UNIFIED-MIC STATUS. A meeting has exactly ONE mic, and it is
-              floor-gated: publishing audio and live transcription are the same switch. */}
-          {!canSpeak && (
-            <div className="border-b border-amber-200 bg-amber-50/70 px-3 py-1.5">
-              <p
-                className="flex items-center gap-1 text-[11px] font-medium text-amber-800"
-                role="status"
-              >
-                <MicOff className="h-3 w-3 shrink-0" />
-                {micPlan.notice || "Muted — you must hold the floor to speak."}
-              </p>
-            </div>
-          )}
-          {canSpeak && !micLive && (
-            <div className="border-b border-emerald-200 bg-emerald-50/70 px-3 py-1.5">
-              <p className="text-[11px] font-medium text-emerald-800" role="status">
-                You hold the floor — unmute to speak to the call, the chat and the translation.
-              </p>
-            </div>
-          )}
+          {/* ROOM MODE + LIVE-MIC STATUS. The floor is a moderation spotlight, not a mic lock:
+              anyone may unmute, and the host's "Mute all guests" is the moderator tool. */}
           {micLive && (
             <div className="border-b border-emerald-300 bg-emerald-100/80 px-3 py-1.5">
               <p
@@ -633,13 +672,14 @@ const MeetingPanel = ({
                 role="status"
               >
                 <Mic className="h-3 w-3 shrink-0 animate-pulse" />
-                You hold the floor — speaking live to the call, chat &amp; translation
+                {officialMode
+                  ? "Live - your voice is being transcribed and translated"
+                  : "Live - microphone open (lobby mode, no transcription)"}
               </p>
             </div>
           )}
-          {/* Any OTHER hook notice (camera/microphone permission failures, device errors).
-              The floor banner above already covers the muted case, so only NEW text shows. */}
-          {meeting.notice && meeting.notice !== micPlan.notice && (
+          {/* Any OTHER hook notice (camera/microphone permission failures, device errors). */}
+          {meeting.notice && (
             <div className="flex items-start justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3 py-1">
               <p className="text-[11px] text-slate-600" role="alert">
                 {meeting.notice}
@@ -669,18 +709,8 @@ const MeetingPanel = ({
             </p>
           )}
 
-          {/* LIVE CAPTIONS while the floor holder speaks — same turn the chat renders,
-              translated as soon as the live translation lands (no finalize, no refresh). */}
-          {caption && (
-            <div className="shrink-0 border-b border-slate-200 bg-slate-50 px-3 py-1.5">
-              <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
-                {caption.translated ? "Live translation" : "Live transcript"} · {captionSpeaker}
-              </p>
-              <p className="mt-0.5 line-clamp-3 whitespace-pre-wrap break-words text-xs leading-5 text-slate-700">
-                {caption.text}
-              </p>
-            </div>
-          )}
+          {/* NO CAPTIONS OVER THE VIDEO. The right rail's Caption Board is the single place live
+              translations are read, so the stage stays clean and unobstructed. */}
 
           {/* BIG SPOTLIGHT + PARTICIPANT BUBBLES (Google-Meet style). */}
           <div className="flex min-h-0 flex-1 flex-col gap-2 p-2">
@@ -836,30 +866,27 @@ const MeetingPanel = ({
             </div>
           )}
 
-          {/* Call controls — wraps instead of overflowing on narrow phones, and keeps the
-              safe-area inset so the buttons never sit under the home indicator. */}
-          <div className="flex shrink-0 flex-wrap items-center justify-center gap-2 border-t border-slate-200 px-2 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
-            {/* THE ONE UNIFIED MIC. Floor-gated: a listener's click is refused with a reason,
-                and the floor holder's single click starts LiveKit audio AND transcription
-                together (and stops both together). */}
+          {/* Call controls — the listed show controls on the left, LEAVE separated on the right,
+              and the safe-area inset so nothing sits under the home indicator. */}
+          <div className="flex shrink-0 flex-wrap items-center gap-2 border-t border-slate-200 px-2 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
+            {/* THE UNIFIED MIC: one tap publishes audio; in Live Show mode it also opens the
+                translated turn. No floor hand-off is required. */}
             <button
               type="button"
               onClick={() => void toggleUnifiedMic()}
-              aria-label={unifiedMicLabel({ canSpeak, micOn: meeting.micEnabled })}
+              aria-label={unifiedMicLabel({ micOn: meeting.micEnabled, officialMode })}
               aria-pressed={micOn}
               aria-disabled={!micPlan.canToggle}
-              title={unifiedMicLabel({ canSpeak, micOn: meeting.micEnabled })}
+              title={unifiedMicLabel({ micOn: meeting.micEnabled, officialMode })}
               className={`flex h-11 items-center gap-2 rounded-xl px-3 text-xs font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
                 micOn
                   ? "bg-rose-600 text-white hover:bg-rose-700"
-                  : canSpeak
-                  ? "bg-emerald-600 text-white hover:bg-emerald-700"
-                  : "bg-slate-100 text-slate-400"
+                  : "bg-emerald-600 text-white hover:bg-emerald-700"
               }`}
             >
               {micOn ? <Mic className="h-5 w-5" /> : <MicOff className="h-5 w-5" />}
               <span className="hidden sm:inline">
-                {unifiedMicLabel({ canSpeak, micOn: meeting.micEnabled })}
+                {unifiedMicLabel({ micOn: meeting.micEnabled, officialMode })}
               </span>
             </button>
 
@@ -877,30 +904,54 @@ const MeetingPanel = ({
               {meeting.cameraEnabled ? <Video className="h-5 w-5" /> : <VideoOff className="h-5 w-5" />}
             </button>
 
-            {isAdmin && (
+            {/* ADMIN: Live Show (translated) <-> pre-show lobby (open call, zero provider cost). */}
+            {isAdmin && onToggleOfficialMode && (
               <button
                 type="button"
-                onClick={() => void endMeetingForAll()}
-                disabled={ending}
-                className={`flex min-h-11 items-center gap-1 rounded-xl px-3 text-xs font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-300 disabled:opacity-60 ${
-                  confirmEnd
-                    ? "bg-rose-700 text-white hover:bg-rose-800"
-                    : "border border-rose-300 text-rose-600 hover:bg-rose-50"
+                onClick={() => void onToggleOfficialMode(!officialMode)}
+                disabled={officialBusy}
+                aria-pressed={officialMode}
+                title={officialModeLabel({ officialMode })}
+                className={`flex h-11 items-center gap-1.5 rounded-xl px-3 text-xs font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 disabled:opacity-60 ${
+                  officialMode
+                    ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-300 hover:bg-emerald-100"
+                    : "bg-slate-100 text-slate-600 hover:bg-slate-200"
                 }`}
               >
-                {ending ? (
-                  <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
+                {officialBusy ? (
+                  <LoaderCircle className="h-4 w-4 animate-spin" aria-hidden="true" />
+                ) : officialMode ? (
+                  <ShieldCheck className="h-4 w-4" aria-hidden="true" />
                 ) : (
-                  <PhoneOff className="h-3.5 w-3.5 sm:hidden" />
+                  <ShieldOff className="h-4 w-4" aria-hidden="true" />
                 )}
-                <span className="hidden sm:inline">{confirmEnd ? "Confirm end" : "End for all"}</span>
+                <span className="hidden md:inline">{officialModeLabel({ officialMode })}</span>
+                <span className="md:hidden">{officialMode ? "ON" : "OFF"}</span>
+              </button>
+            )}
+
+            {/* ADMIN: one tap mutes every GUEST (the host keeps the microphone). */}
+            {isAdmin && onMuteAll && (
+              <button
+                type="button"
+                onClick={() => void onMuteAll()}
+                disabled={muteAllBusy}
+                title="Mute all guests"
+                className="flex h-11 items-center gap-1.5 rounded-xl bg-slate-100 px-3 text-xs font-semibold text-slate-700 hover:bg-rose-50 hover:text-rose-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-300 disabled:opacity-60"
+              >
+                {muteAllBusy ? (
+                  <LoaderCircle className="h-4 w-4 animate-spin" aria-hidden="true" />
+                ) : (
+                  <VolumeX className="h-4 w-4" aria-hidden="true" />
+                )}
+                <span className="hidden md:inline">Mute all</span>
               </button>
             )}
 
             <button
               type="button"
               onClick={() => void leave()}
-              className="flex min-h-11 items-center gap-2 rounded-xl bg-rose-600 px-4 text-sm font-semibold text-white hover:bg-rose-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-300"
+              className="ml-auto flex min-h-11 items-center gap-2 rounded-xl bg-rose-600 px-4 text-sm font-semibold text-white hover:bg-rose-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-300"
             >
               <PhoneOff className="h-4 w-4" /> Leave
             </button>

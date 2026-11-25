@@ -126,13 +126,25 @@ export const meetingRoomName = (groupId) => `group-${String(groupId)}`;
 // Participant metadata travels as a JSON STRING (LiveKit's own contract). It is display
 // data only - the AUTHORITATIVE identity is the JWT `sub`, and `canSpeak` is recomputed
 // server-side on every token issue.
-export const buildParticipantMetadata = ({ displayName, photoURL, language, canSpeak } = {}) =>
+export const buildParticipantMetadata = ({ displayName, photoURL, language, canSpeak, officialMode } = {}) =>
   JSON.stringify({
     displayName: displayName ?? null,
     photoURL: photoURL ?? null,
     language: language ?? null,
     canSpeak: Boolean(canSpeak),
+    // Informational: the room mode at join time. Authoritative state is the group document, and
+    // a live toggle is broadcast (and enforced at the SFU), never inferred from this snapshot.
+    officialMode: officialMode === true,
   });
+
+// WHICH TRACKS MAY A PARTICIPANT PUBLISH?
+//
+// The TOKEN always allows camera + microphone, so a mid-call floor change never needs a token
+// refresh and never forces a reconnect. Official mode is instead enforced at the SFU with
+// `UpdateParticipant` (see livekitAdmin.updateParticipant), which narrows the allowed sources for
+// a participant who does not hold the floor. An open call grants the microphone to everyone.
+export const publishSourcesFor = ({ officialMode, canSpeak } = {}) =>
+  officialMode === true && !canSpeak ? ["camera"] : ["camera", "microphone"];
 
 // A joinable participant token.
 //

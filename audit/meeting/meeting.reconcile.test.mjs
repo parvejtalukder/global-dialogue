@@ -7,11 +7,16 @@ import {
   reconcileUnifiedMic,
 } from "../../src/lib/client/meeting.js";
 
-test("audio live WITHOUT the floor is always closed", () => {
+test("audio live with NO transcript and no start in flight is always rolled back", () => {
   for (const starting of [false, true]) {
     for (const speaking of [false, true]) {
-      const plan = reconcileUnifiedMic({ canSpeak: false, micOn: true, speaking, starting });
-      assert.equal(plan.closeMic, true, `must close (speaking=${speaking}, starting=${starting})`);
+      const plan = reconcileUnifiedMic({ micOn: true, speaking, starting });
+      // Only an in-flight start OR a live transcript keeps the mic open.
+      assert.equal(
+        plan.closeMic,
+        !starting && !speaking,
+        `unexpected close decision (speaking=${speaking}, starting=${starting})`
+      );
     }
   }
 });

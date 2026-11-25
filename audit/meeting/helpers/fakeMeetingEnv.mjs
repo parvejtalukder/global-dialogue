@@ -52,10 +52,11 @@ export const makeService = ({
   configured = true,
   floor = { turnId: null, speakerId: null, state: "idle" },
   removeThrows = false,
+  participants = [{ identity: "someone" }],
 } = {}) => {
   const { db, store } = createFakeDb();
   store.groups.push({ _id: DEFAULT_ID, name: "Global Dialogue", floor });
-  const calls = { token: 0, participation: 0, admin: 0, removed: null, deleted: null, tokenArgs: null };
+  const calls = { token: 0, participation: 0, admin: 0, removed: null, deleted: null, tokenArgs: null, permissions: [] };
 
   const service = createMeetingService({
     getDB: async () => db,
@@ -88,7 +89,12 @@ export const makeService = ({
       calls.deleted = args;
       return { ok: true };
     },
-    listParticipants: async () => ({ ok: true, participants: [{ identity: "someone" }] }),
+    listParticipants: async () => ({ ok: true, participants }),
+    // SFU publish-permission updates (Official mode sync + Mute all guests).
+    updateParticipantPermissions: async (args) => {
+      calls.permissions.push(args);
+      return { ok: true };
+    },
     readConfig: () =>
       configured
         ? { configured: true, url: "wss://livekit.test", apiKey: "key", apiSecret: "secret" }

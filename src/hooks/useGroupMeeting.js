@@ -64,6 +64,9 @@ const useGroupMeeting = ({
   canSpeak = false,
   currentUserId = "",
   floorSpeakerId = null,
+  // OFFICIAL mode. `true` = floor-gated audio + transcription/translation.
+  // `false` = open call: every joined participant may unmute, and no transcription starts.
+  officialMode = true,
 }) => {
   const [status, setStatus] = useState(MEETING_STATUS.IDLE);
   const [supported, setSupported] = useState(null); // null = unknown until the first join
@@ -243,7 +246,8 @@ const useGroupMeeting = ({
         // ignore
       }
       setStatus(MEETING_STATUS.CONNECTED);
-      if (!canSpeak) setNotice(resolveMicPolicy({ canSpeak }).notice);
+      // Nobody is "muted until they hold the floor" any more: a show is concurrent and a lobby is
+      // an open call, so the mic starts OFF (no surprise echo) but is free to open.
       sync();
       return room;
     } catch (err) {
@@ -257,7 +261,7 @@ const useGroupMeeting = ({
       roomRef.current = null;
       return null;
     }
-  }, [groupId, canSpeak, detachAudio, sync]);
+  }, [groupId, detachAudio, sync]);
 
   // Keep the latest `join` reachable from the Disconnected handler (which is registered
   // once) without re-subscribing the room on every render.
@@ -292,24 +296,11 @@ const useGroupMeeting = ({
     leaveRef.current = leave;
   }, [leave]);
 
-  // MICROPHONE — floor-gated. A listener cannot open the mic, and every refused attempt is
-  // reported rather than silently ignored.
+  // MICROPHONE — free for every joined participant (the floor is a spotlight, not a permission).
+  // A refused request is still reported rather than silently ignored.
   const toggleMic = useCallback(async () => {
     const room = roomRef.current;
     if (!room || !connected) return false;
-    if (!micEnabled) {
-      const policy = resolveMicPolicy({ canSpeak, micRequested: true });
-      if (!policy.allowed) {
-        setNotice(policy.notice);
-        try {
-          await room.localParticipant.setMicrophoneEnabled(false);
-        } catch {
-          // ignore
-        }
-        setMicEnabled(false);
-        return false;
-      }
-    }
     const next = !micEnabled;
     try {
       await room.localParticipant.setMicrophoneEnabled(next);
@@ -320,7 +311,7 @@ const useGroupMeeting = ({
       setNotice(err?.message || "Could not change the microphone.");
       return micEnabled;
     }
-  }, [canSpeak, connected, micEnabled]);
+  }, [connected, micEnabled]);
 
   // DETERMINISTIC microphone control (not a toggle). The unified mic sets an EXACT state
   // together with transcription, so a lost click/toggle race can never desync "audio is live"
@@ -329,19 +320,10 @@ const useGroupMeeting = ({
     const room = roomRef.current;
     if (!room || !connected) return false;
     const target = Boolean(next);
-    if (target) {
-      const policy = resolveMicPolicy({ canSpeak, micRequested: true });
-      if (!policy.allowed) {
-        setNotice(policy.notice);
-        // Defensive: a non-floor member must never end up publishing audio.
-        try {
-          await room.localParticipant.setMicrophoneEnabled(false);
-        } catch {
-          // ignore
-        }
-        setMicEnabled(false);
-        return false;
-      }
+    const policy = resolveMicPolicy({ participant: true, officialMode });
+    if (!policy.allowed) {
+      setNotice(policy.notice);
+      return false;
     }
     try {
       await room.localParticipant.setMicrophoneEnabled(target);
@@ -352,7 +334,21 @@ const useGroupMeeting = ({
       setNotice(err?.message || "Could not change the microphone.");
       return micEnabled;
     }
-  }, [canSpeak, connected, micEnabled]);
+  }, [connected, micEnabled, officialMode]);
+
+  // HOST ACTION: "Mute all guests" closes THIS client's microphone immediately (the SFU also
+  // revokes the publish permission, but the UI must never look unmuted while it is silent).
+  const forceMute = useCallback(async () => {
+    const room = roomRef.current;
+    setMicEnabled(false);
+    if (!room || !connected) return false;
+    try {
+      await room.localParticipant.setMicrophoneEnabled(false);
+    } catch {
+      // already off / device gone
+    }
+    return true;
+  }, [connected]);
 
   // CAMERA — not floor-gated (the floor governs speaking, not being seen).
   const toggleCamera = useCallback(async () => {
@@ -382,22 +378,9 @@ const useGroupMeeting = ({
     }
   }, []);
 
-  // FLOOR ALIGNMENT: losing the floor mid-call mutes the microphone again. The `groupFloor`
-  // socket event updates `canSpeak` upstream, so this runs the moment the floor moves.
-  useEffect(() => {
-    if (!connected || canSpeak) return;
-    const room = roomRef.current;
-    if (!room) return;
-    if (room.localParticipant?.isMicrophoneEnabled) {
-      void room.localParticipant
-        .setMicrophoneEnabled(false)
-        .then(() => {
-          setMicEnabled(false);
-          setNotice(resolveMicPolicy({ canSpeak: false }).notice);
-        })
-        .catch(() => {});
-    }
-  }, [canSpeak, connected]);
+  // NO FLOOR FORCE-MUTE. Losing the floor no longer closes the microphone: a show has concurrent
+  // speakers, and a moderator who wants silence uses "Mute all guests" (which the server also
+  // enforces at the SFU). The hook therefore never mutes someone because the floor moved.
 
   // Leaving when the panel closes keeps the SFU room clean (no ghost participant).
   useEffect(() => {
@@ -509,9 +492,15 @@ const useGroupMeeting = ({
     leave,
     toggleMic,
     requestMic,
+    // Host-driven force mute ("Mute all guests"): closes the local microphone right away.
+    forceMute,
     toggleCamera,
     enableAudioPlayback,
     dismissNotice,
+    // The room mode this hook is driving: `true` = official (floor + transcription),
+    // `false` = open call (free mic, no transcription).
+    officialMode: officialMode !== false,
+    openCall: officialMode === false,
   };
 };
 

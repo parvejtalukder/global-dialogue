@@ -21,10 +21,12 @@ import {
   buildParticipantMetadata,
   describeConfigFailure,
   meetingRoomName,
+  publishSourcesFor,
   readLivekitConfig,
   summarizeConfigProblems,
 } from "./livekitToken.js";
 import { canActAsGroupAdmin, privilegeRank } from "./roles.js";
+import { officialModeOf } from "./officialMode.js";
 
 export const MEETING_STATUS = { IDLE: "idle", LIVE: "live", ENDED: "ended" };
 
@@ -61,8 +63,21 @@ const toOid = (value) => {
 // The ONE rule that aligns speaking with the group's floor:
 //   the current floor holder speaks, and a group/system admin is always permitted to speak.
 // Everyone else joins as a listener (muted) while retaining full video/audio subscription.
-export const canSpeakInMeeting = ({ actorId, floor, user, membership }) =>
-  String(floor?.speakerId ?? "") === String(actorId ?? "") ||
+export const canSpeakInMeeting = ({ actorId, floor, user, membership, officialMode } = {}) => {
+  // OPEN CALL (officialMode === false): there is no floor to hold, so every joined participant
+  // may publish audio. Callers that do not pass the flag keep the strict floor semantics.
+  if (officialMode === false) return true;
+  return (
+    String(floor?.speakerId ?? "") === String(actorId ?? "") ||
+    canActAsGroupAdmin({ actorRank: privilegeRank({ user, membership }) })
+  );
+};
+
+// Who may publish the MICROPHONE in a SHOW-MODE room? Everyone who is in the call. The rigid
+// single-speaker floor no longer applies (a 50-person panel talks naturally; `muteAllGuests` is
+// the moderation tool), so this is informational only and must never be used to force-mute.
+// A moderator is still marked as such so the roster can badge them.
+export const isModeratorInMeeting = ({ user, membership } = {}) =>
   canActAsGroupAdmin({ actorRank: privilegeRank({ user, membership }) });
 
 export const createMeetingService = ({
@@ -81,6 +96,8 @@ export const createMeetingService = ({
   // Overridable for tests; defaults read the real server configuration.
   readConfig = readLivekitConfig,
   roomNameFor = meetingRoomName,
+  // Best-effort SFU permission update (LiveKit UpdateParticipant), injected by the factory.
+  updateParticipantPermissions = null,
   resolveDefaultId = resolveDefaultGroupId,
 }) => {
   const col = async (name) => (await getDB()).collection(name);
@@ -152,11 +169,14 @@ export const createMeetingService = ({
         ...summarizeConfigProblems(cfg),
       },
       floor: publicFloorBrief(group.floor),
+      // The room mode, so the panel renders the same controls every other client does.
+      officialMode: officialModeOf(group),
       canSpeak: canSpeakInMeeting({
         actorId: actor._id,
         floor: group.floor,
         user: actor,
         membership,
+        officialMode: officialModeOf(group),
       }),
       self: {
         identity: String(actor._id),
@@ -193,17 +213,20 @@ export const createMeetingService = ({
       { upsert: true, returnDocument: "after" }
     );
 
+    const officialMode = officialModeOf(group);
     const canSpeak = canSpeakInMeeting({
       actorId: actor._id,
       floor: group.floor,
       user: actor,
       membership,
+      officialMode,
     });
     const metadata = buildParticipantMetadata({
       displayName: actor.displayName ?? null,
       photoURL: actor.photoURL ?? null,
       language: actor.language ?? null,
       canSpeak,
+      officialMode,
     });
 
     const token = await issueToken({
@@ -232,6 +255,7 @@ export const createMeetingService = ({
       url: cfg.url,
       roomName,
       canSpeak,
+      officialMode,
       floor: publicFloorBrief(group.floor),
       startedAt: meeting?.startedAt || ts,
     };
@@ -286,11 +310,117 @@ export const createMeetingService = ({
     }
   }
 
+  // OFFICIAL MODE <-> SFU MICROPHONE SYNC (best-effort).
+  //
+  // The mode no longer RESTRICTS who may publish audio: a show is concurrent, and a lobby is an
+  // open call, so every joined participant holds a microphone permission. This sync therefore
+  // RESTORES microphone publishing for everyone (the repair step after an earlier narrowing, e.g.
+  // an old "Mute all" that used `UpdateParticipant`). Muting is a deliberate moderator action
+  // (`muteAllGuests`), never a side effect of the mode.
+  //
+  // Never throws: the mode is already authoritative in the database and every client enforces it
+  // locally, so an unreachable SFU must not fail the toggle.
+  async function syncOfficialMode({ groupId } = {}) {
+    if (typeof updateParticipantPermissions !== "function" || typeof listParticipants !== "function") {
+      return { synced: 0, skipped: true };
+    }
+    const room = roomNameFor(groupId);
+    let listed;
+    try {
+      listed = await listParticipants({ room });
+    } catch {
+      return { synced: 0, skipped: true };
+    }
+    if (!listed?.ok) return { synced: 0, skipped: true };
+
+    const sources = publishSourcesFor({ officialMode: false, canSpeak: true });
+    const results = await Promise.all(
+      (listed.participants || []).map(async (participant) => {
+        const identity = String(participant?.identity || "");
+        if (!identity) return false;
+        try {
+          const result = await updateParticipantPermissions({ room, identity, sources });
+          return Boolean(result?.ok);
+        } catch {
+          // one participant must never abort the sync
+          return false;
+        }
+      })
+    );
+    const synced = results.filter(Boolean).length;
+    return { synced, room };
+  }
+
+  // ONE-TAP "MUTE ALL GUESTS" at the SFU. Guests are the participants whose join metadata did not
+  // grant `canSpeak` (the host/moderators keep their microphone); the acting moderator is never
+  // touched. Revoking the microphone permission disconnects any live audio immediately, and the
+  // per-client `groupMuteAll` broadcast closes the UI switch for everyone else.
+  async function muteAllGuests({ groupId, exceptIdentity = null } = {}) {
+    if (typeof updateParticipantPermissions !== "function" || typeof listParticipants !== "function") {
+      return { muted: 0, skipped: 0, unsupported: true };
+    }
+    const room = roomNameFor(groupId);
+    let listed;
+    try {
+      listed = await listParticipants({ room });
+    } catch {
+      return { muted: 0, skipped: 0, failed: true };
+    }
+    if (!listed?.ok) return { muted: 0, skipped: 0, skippedReason: "sfu_unavailable" };
+
+    const keep = exceptIdentity != null ? String(exceptIdentity) : "";
+    const mutedSources = publishSourcesFor({ officialMode: true, canSpeak: false });
+    let skipped = 0;
+    const targets = [];
+    for (const participant of listed.participants || []) {
+      const identity = String(participant?.identity || "");
+      if (!identity) continue;
+      if (keep && identity === keep) {
+        skipped += 1;
+        continue;
+      }
+      let canSpeak = false;
+      if (participant?.metadata) {
+        try {
+          canSpeak = JSON.parse(participant.metadata)?.canSpeak === true;
+        } catch {
+          canSpeak = false;
+        }
+      }
+      if (canSpeak) {
+        skipped += 1;
+        continue;
+      }
+      targets.push(identity);
+    }
+    // ONE sweep, fired in PARALLEL: a 50-guest room must not take 50 sequential round-trips.
+    const results = await Promise.all(
+      targets.map(async (identity) => {
+        try {
+          const result = await updateParticipantPermissions({
+            room,
+            identity,
+            sources: mutedSources,
+          });
+          return Boolean(result?.ok);
+        } catch {
+          return false;
+        }
+      })
+    );
+    const muted = results.filter(Boolean).length;
+    return { muted, skipped, room };
+  }
+
   return {
     getMeeting,
     issueMeetingToken,
     endMeeting,
     revokeParticipant,
+    // Official dialogue <-> open call: enforce the mode at the SFU.
+    syncOfficialMode,
+    // Moderator: revoke every guest microphone in one sweep.
+    muteAllGuests,
     // Exposed for callers/tests that need the gate on its own.
     assertMeetingGroup,
   };

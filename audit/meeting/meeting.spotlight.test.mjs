@@ -12,11 +12,21 @@ const person = (identity) => ({ identity, name: identity, cameraEnabled: true })
 const ROOM = [person("me"), person("alice"), person("bob"), person("carol")];
 const SELF = "me";
 
-test("the FLOOR holder takes the spotlight", () => {
+test("the ACTIVE speaker takes the spotlight over the floor (the stage follows the audio)", () => {
   const spotlight = pickSpotlight({
     participants: ROOM,
     floorSpeakerId: "alice",
     activeSpeakerIds: ["bob"],
+    currentUserId: SELF,
+  });
+  assert.equal(spotlight.identity, "bob");
+});
+
+test("with nobody audible, the FLOOR holder (host) is the fallback", () => {
+  const spotlight = pickSpotlight({
+    participants: ROOM,
+    floorSpeakerId: "alice",
+    activeSpeakerIds: [],
     currentUserId: SELF,
   });
   assert.equal(spotlight.identity, "alice");
@@ -39,6 +49,17 @@ test("SELF-FALLBACK: when nobody speaks, the local user is shown large", () => {
     currentUserId: SELF,
   });
   assert.equal(spotlight.identity, SELF);
+});
+
+test("a silent show frames the HOST before falling back to the local user", () => {
+  const spotlight = pickSpotlight({
+    participants: ROOM,
+    activeSpeakerIds: [],
+    floorSpeakerId: null,
+    hostSpeakerId: "carol",
+    currentUserId: SELF,
+  });
+  assert.equal(spotlight.identity, "carol");
 });
 
 test("a manual PIN wins over the floor and the active speaker", () => {

@@ -27,6 +27,7 @@ import {
   parseAzureResponse,
 } from "../../src/lib/server/azureTranslate.js";
 import { translateText } from "../../src/lib/server/translate.js";
+import { readerText } from "../../src/lib/client/groupReducer.js";
 import { baseLanguage, languageParts, sameLanguage } from "../../src/lib/server/translateCodes.js";
 import { translationDiagnostics } from "../../src/lib/server/translateDiagnostics.js";
 
@@ -109,8 +110,29 @@ const createCollection = (rows) => ({
     return row ? { ...row } : null;
   },
   find(filter = {}) {
-    const matched = rows.filter((candidate) => matches(candidate, filter));
-    return { async toArray() { return matched.map((row) => ({ ...row })); } };
+    const matched = rows.filter((candidate) => matches(candidate, filter)).map((row) => ({ ...row }));
+    const cursor = {
+      async toArray() {
+        return matched;
+      },
+      sort(spec = {}) {
+        const [key, direction] = Object.entries(spec)[0] || [];
+        if (key) {
+          matched.sort((left, right) => {
+            const a = getPath(left, key);
+            const b = getPath(right, key);
+            if (a === b) return 0;
+            return (a > b ? 1 : -1) * (direction === -1 ? -1 : 1);
+          });
+        }
+        return cursor;
+      },
+      limit(count) {
+        matched.splice(Math.max(0, Number(count) || 0));
+        return cursor;
+      },
+    };
+    return cursor;
   },
   async findOneAndUpdate(filter = {}, update = {}, options = {}) {
     let row = rows.find((candidate) => matches(candidate, filter));
@@ -258,6 +280,218 @@ test("a provider failure fails ONLY that language and keeps its ERROR CODE", asy
   assert.equal(live.turn.transcript.originalText, "আমার নাম পারভেজ");
 });
 
+// ---- the GROUP reading language (POST /history-language) -------------------------------
+test("a member's GROUP language adds a target even when every profile is English", async () => {
+  // Both members have users.language = "en": without the group preference the room has exactly
+  // ONE candidate language, which equals the source, so nothing is translated (the reported bug).
+  const world = createWorld({ speakerLanguage: "en", readers: ["en"] });
+  await world.start();
+  const reader = world.readers[0];
+
+  const switched = await world.service.generateHistoryLanguage({
+    actor: reader,
+    groupId: world.groupId,
+    language: "bn",
+    limit: 10,
+  });
+  assert.equal(switched.saved, true, "the choice is persisted on the member's membership");
+  assert.equal(world.membershipOf(reader._id).historyLanguage, "bn");
+
+  // The lookup now sees BOTH languages, so an ENGLISH turn has a Bengali target.
+  assert.deepEqual(await world.service.activeMemberLanguages(world.groupId), ["bn", "en"]);
+
+  const live = await world.snapshot(1, "hello, this is the floor speaking");
+  assert.equal(live.turn.translations.bn.status, "done");
+  assert.equal(live.turn.translations.bn.mode, "live");
+  assert.deepEqual(world.calls, [{ source: "en", target: "bn", mode: "live" }]);
+
+  const finalized = await world.finalize(1, "hello, this is the floor speaking, finally");
+  assert.equal(finalized.turn.translations.bn.status, "done");
+  assert.equal(finalized.turn.translations.bn.mode, "final");
+  assert.equal(world.calls.at(-1).mode, "final");
+});
+
+test("the reader sees the GROUP-language translation through readerText", async () => {
+  const world = createWorld({ speakerLanguage: "en", readers: ["en"] });
+  await world.start();
+  await world.service.generateHistoryLanguage({
+    actor: world.readers[0],
+    groupId: world.groupId,
+    language: "bn",
+    limit: 10,
+  });
+  const finalized = await world.finalize(1, "a turn that must be readable in Bengali");
+
+  // What GroupWindow renders for a Bengali reader.
+  const view = readerText(finalized.turn, "bn");
+  assert.equal(view.showing, "translated");
+  assert.equal(view.text, finalized.turn.translations.bn.text);
+  assert.equal(view.stale, false);
+  // ...and an English reader still gets the source.
+  assert.equal(readerText(finalized.turn, "en").showing, "source");
+});
+
+test("switching language backfills FINAL history and the RECORDING turn (as live, not final)", async () => {
+  const world = createWorld({ speakerLanguage: "en", readers: ["en"] });
+  await world.start();
+  await world.snapshot(1, "an english sentence");
+  const reader = world.readers[0];
+
+  const switched = await world.service.generateHistoryLanguage({
+    actor: reader,
+    groupId: world.groupId,
+    language: "bn",
+    limit: 10,
+  });
+  assert.equal(switched.generated, 1, "the in-progress turn is translated too");
+  const transcription = world.turn().translations.bn;
+  assert.equal(transcription.status, "done");
+  assert.equal(
+    transcription.mode,
+    "live",
+    "a recording turn must NOT be marked final (that would freeze later snapshots)"
+  );
+
+  // Proof it is not frozen: the next snapshot still updates the Bengali text.
+  const live = await world.snapshot(2, "an english sentence, still going");
+  assert.equal(live.turn.translations.bn.revision, 2);
+  assert.equal(live.turn.translations.bn.status, "done");
+
+  // And finalizing replaces it with the final pass.
+  const finalized = await world.finalize(2, "an english sentence, done");
+  assert.equal(finalized.turn.translations.bn.mode, "final");
+});
+
+test("a group preference is honoured for FINAL history backfill", async () => {
+  const world = createWorld({ speakerLanguage: "en", readers: ["en"] });
+  await world.start();
+  await world.finalize(1, "history that predates the switch");
+  assert.equal(world.turn().translations.bn, undefined, "nothing to translate for, yet");
+
+  const switched = await world.service.generateHistoryLanguage({
+    actor: world.readers[0],
+    groupId: world.groupId,
+    language: "bn",
+  });
+  assert.equal(switched.generated, 1);
+  assert.equal(world.turn().translations.bn.status, "done");
+  assert.equal(world.turn().translations.bn.mode, "final");
+});
+
+test("a SYSTEM ADMIN with NO membership row is REGISTERED, then translated for", async () => {
+  // The reported case: the Bengali reader is a system admin, who participates in a room WITHOUT
+  // a `group_members` row. The membership-only write used to match nothing, so the choice
+  // vanished and the room kept reporting a single candidate language.
+  const world = createWorld({ speakerLanguage: "en", readers: ["en"] });
+  await world.start();
+  const admin = { _id: new ObjectId(), displayName: "Admin", language: "bn", role: "admin" };
+  assert.equal(world.membershipOf(admin._id), null, "no membership row to begin with");
+  assert.equal(world.store.group_members.length, 2);
+
+  const switched = await world.service.generateHistoryLanguage({
+    actor: admin,
+    groupId: world.groupId,
+    language: "bn",
+    limit: 10,
+  });
+
+  // 1. A REAL active membership now exists, in the documented shape.
+  const row = world.membershipOf(admin._id);
+  assert.ok(row, "the admin must be registered as a member");
+  assert.equal(row.status, "active");
+  assert.equal(row.role, "admin");
+  assert.equal(row.userId instanceof ObjectId, true, "stored as an ObjectId, like every other row");
+  assert.equal(String(row.groupId), String(world.groupId));
+  assert.ok(row.joinedAt, "the registration is timestamped");
+  assert.equal(world.store.group_members.length, 3, "exactly one row, no duplicates");
+  assert.equal(world.store.groups[0].memberCount, 3, "the counter is recomputed from the rows");
+
+  // 2. Both stores agree, so both flags succeed cleanly.
+  assert.equal(switched.saved, true);
+  assert.equal(switched.savedOnGroup, true);
+  assert.equal(switched.savedOnMembership, true, "the mirror now finds the registered row");
+  assert.equal(world.store.groups[0].groupLanguagePrefs[String(admin._id)], "bn");
+
+  // 3. Idempotent: a second call writes no duplicate row and cannot double-count.
+  await world.service.generateHistoryLanguage({ actor: admin, groupId: world.groupId, language: "bn" });
+  assert.equal(world.store.group_members.length, 3);
+  assert.equal(world.store.groups[0].memberCount, 3);
+
+  // 4. The room now translates for the admin.
+  assert.deepEqual(await world.service.activeMemberLanguages(world.groupId), ["bn", "en"]);
+  const live = await world.snapshot(1, "hello everyone, this is english");
+  assert.equal(live.turn.translations.bn.status, "done");
+  assert.equal(live.turn.translations.bn.mode, "live");
+  const finalized = await world.finalize(1, "hello everyone, this is english, finally");
+  assert.equal(finalized.turn.translations.bn.status, "done");
+  assert.equal(finalized.turn.translations.bn.mode, "final");
+});
+
+test("OPENING the group registers a system admin and shows them in the roster", async () => {
+  const world = createWorld({ speakerLanguage: "en", readers: ["en"] });
+  const admin = { _id: new ObjectId(), displayName: "Admin", language: "bn", role: "admin" };
+  world.store.users.push({ _id: admin._id, displayName: "Admin", language: "bn", role: "admin" });
+
+  const detail = await world.service.getGroup({ actor: admin, groupId: world.groupId });
+  const row = world.membershipOf(admin._id);
+  assert.ok(row && row.status === "active", "opening the room registers the admin");
+  assert.equal(row.role, "admin");
+  assert.equal(
+    detail.members.some((member) => member.userId === String(admin._id)),
+    true,
+    "and the roster they receive already contains them"
+  );
+  // The FIRST response must not lag the roster it carries (memberCount is recomputed on
+  // registration, so the group document read before it is one member behind).
+  assert.equal(detail.group.memberCount, detail.members.length);
+  assert.equal(detail.group.memberCount, 3);
+
+  // Opening again is a no-op: no second row, no counter drift.
+  await world.service.getGroup({ actor: admin, groupId: world.groupId });
+  assert.equal(world.store.group_members.length, 3);
+  assert.equal(world.store.groups[0].memberCount, 3);
+});
+
+test("a NON-admin without a membership row is still refused, and no row is invented", async () => {
+  const world = createWorld({ speakerLanguage: "en", readers: ["en"] });
+  const stranger = { _id: new ObjectId(), displayName: "Stranger", language: "en", role: "reader" };
+  await assert.rejects(
+    () => world.service.getGroup({ actor: stranger, groupId: world.groupId }),
+    (error) => {
+      assert.equal(error.status, 403);
+      return true;
+    }
+  );
+  await assert.rejects(
+    () => world.service.generateHistoryLanguage({ actor: stranger, groupId: world.groupId, language: "bn" }),
+    (error) => {
+      assert.equal(error.status, 403);
+      return true;
+    }
+  );
+  assert.equal(world.membershipOf(stranger._id), null, "nothing was created for a non-admin");
+  assert.equal(world.store.group_members.length, 2, "the roster is untouched");
+});
+
+test("a legacy STRING groupId membership is still counted", async () => {
+  const world = createWorld({ speakerLanguage: "en", readers: ["en"] });
+  await world.start();
+  // A row written when the id was stored as a string must not disappear from the lookup.
+  const legacyUserId = new ObjectId();
+  world.store.users.push({ _id: legacyUserId, displayName: "Legacy", language: "hi" });
+  world.store.group_members.push({
+    groupId: String(world.groupId),
+    userId: legacyUserId,
+    status: "active",
+    role: "member",
+  });
+
+  assert.deepEqual(await world.service.activeMemberLanguages(world.groupId), ["en", "hi"]);
+
+  const live = await world.snapshot(1, "an english turn with a hindi reader");
+  assert.equal(live.turn.translations.hi.status, "done");
+});
+
 
 // ---- a ready-to-drive room ------------------------------------------------------------
 const TURN_ID = 1;
@@ -287,9 +521,12 @@ const createWorld = ({ speakerLanguage = "bn", readers = ["en"], translate } = {
   });
   store.users.push({ _id: speakerId, displayName: "Speaker", language: speakerLanguage });
   store.group_members.push({ groupId, userId: speakerId, status: "active", role: "member" });
+  const readerActors = [];
   for (const language of readers) {
     const readerId = new ObjectId();
-    store.users.push({ _id: readerId, displayName: `Reader ${language}`, language });
+    const reader = { _id: readerId, displayName: `Reader ${language}`, language };
+    readerActors.push(reader);
+    store.users.push({ _id: readerId, ...reader });
     store.group_members.push({ groupId, userId: readerId, status: "active", role: "member" });
   }
 
@@ -311,8 +548,12 @@ const createWorld = ({ speakerLanguage = "bn", readers = ["en"], translate } = {
     store,
     calls,
     db,
+    service,
     groupId,
     speaker,
+    readers: readerActors,
+    membershipOf: (userId) =>
+      store.group_members.find((row) => String(row.userId) === String(userId)) || null,
     turn: () => store.group_turns.find((row) => row.turnId === TURN_ID),
     start: () =>
       service.startRecording({ actor: speaker, groupId, turnId: TURN_ID, sessionId: SESSION }),
