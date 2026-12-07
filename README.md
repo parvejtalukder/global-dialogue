@@ -1,4 +1,4 @@
-# KKI Smart Connects
+# KKI Global Dialogue
 
 A full-stack **Next.js 16 (App Router)** application. This is the previous
 `kki-smart-connects-frontend` (Next.js) and `kki-smart-connects-backend`
