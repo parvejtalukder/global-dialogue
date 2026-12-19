@@ -14,7 +14,7 @@
 //     this module calls, so there is exactly one validation implementation);
 //   - a superseded attempt (`options.signal` aborted) rejects with `translate_superseded`;
 //   - the free (key-less) fallback still rescues an Azure outage.
-import { SUPERSEDED_CODE, providerError } from "./translateCodes.js";
+import { SUPERSEDED_CODE, providerError, sameLanguage } from "./translateCodes.js";
 import { extractDeltaContent } from "./translationOutput.js";
 import { translateText } from "./translate.js";
 
@@ -66,7 +66,11 @@ export const validateStreamRequest = (text, sourceLanguage, targetLanguage) => {
   }
   const source = String(sourceLanguage || "").trim() || "auto-detect";
   const target = String(targetLanguage).trim();
-  return { ok: true, source, target, sameLanguage: source.toLowerCase() === target.toLowerCase() };
+  // Language IDENTITY, not raw string equality: `en` and `en-US` are the same language, while
+  // `zh-Hans`/`zh-Hant` are not (see translateCodes.js#sameLanguage). The raw comparison marked a
+  // regional variant as "different", so the provider was asked to translate a language into
+  // itself and the echoed answer was rejected by the output contract.
+  return { ok: true, source, target, sameLanguage: sameLanguage(source, target) };
 };
 
 // ONE provider request per attempt. `onDelta(delta, full)` is invoked ONCE with the finished

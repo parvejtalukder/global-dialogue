@@ -5,6 +5,33 @@
 // duration and the safe error CODE. It never prints transcripts, translations, provider
 // bodies, tokens or credentials - there is no code path here that receives them.
 import { traceEnabled } from "./trace.js";
+import { azureDiagnostics } from "./azureTranslate.js";
+import { isFreeFallbackEnabled } from "./freeTranslate.js";
+
+// NON-SECRET translation readiness, for `/api/health`.
+//
+// It answers the three questions that actually break translation in production:
+//   1. is a provider key configured, and WHICH variable supplied it?
+//   2. is the key-less fallback available (so an outage degrades instead of failing)?
+//   3. is queue mode on, and is the Redis it needs actually configured?
+//
+// It exposes environment-variable NAMES, booleans and the endpoint host only - never a key.
+export const translationDiagnostics = (env = process.env) => {
+  const queueEnabled = env?.TRANSLATION_QUEUE === "1";
+  const redisConfigured = Boolean(env?.REDIS_URL);
+  return {
+    primary: azureDiagnostics(env),
+    freeFallback: isFreeFallbackEnabled(env),
+    queue: {
+      enabled: queueEnabled,
+      redisConfigured,
+      // Queue mode without Redis silently runs in-process (translationPath.js), which is a
+      // SUPPORTED degradation - but an operator should be able to see it.
+      ranInProcess: queueEnabled && !redisConfigured,
+    },
+  };
+};
+
 
 const safeId = (value) => {
   if (value === null || value === undefined || value === "") return "none";

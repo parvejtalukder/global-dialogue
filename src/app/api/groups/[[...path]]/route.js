@@ -1,6 +1,7 @@
 import { verifyFirebaseToken } from "@/lib/server/auth";
 import { handleApiError, ApiError, json } from "@/lib/server/http";
 import { groupService } from "@/lib/server/groupsFactory";
+import { meetingService } from "@/lib/server/meetingFactory";
 import { validateImageForm } from "@/lib/server/message-image";
 import { IMAGE_MAX_MB, MULTIPART_MAX_BYTES } from "@/lib/shared/limits";
 import { isCloudinaryConfigured } from "@/lib/server/cloudinary";
@@ -117,6 +118,44 @@ const dispatch = async ({ method, path, actor, body, request, query = {} }) => {
 
   if (section === "history-language" && method === "POST") {
     return { data: await svc.generateHistoryLanguage({ actor, groupId, language: body.language, limit: body.limit }) };
+  }
+
+  // ---- video meetings (SFU / LiveKit) ----
+  // GET  /meeting        -> meeting snapshot (+ floor-derived canSpeak, participants)
+  // POST /meeting/token  -> { token, url, roomName }; LIVEKIT_* never leaves the server
+  // POST /meeting/end    -> moderator: close the meeting and force-disconnect the room
+  //
+  // ENABLED FOR THE DEFAULT GROUP ONLY. meetingService() re-checks that (and
+  // requireParticipation) before doing anything, so a non-default group gets a controlled
+  // 403 even if a client calls this path directly.
+  if (section === "meeting") {
+    const meetings = meetingService();
+    if (!rest[0] && method === "GET") {
+      return { data: await meetings.getMeeting({ actor, groupId }) };
+    }
+    if (rest[0] === "token" && method === "POST") {
+      return { data: await meetings.issueMeetingToken({ actor, groupId }) };
+    }
+    if (rest[0] === "end" && method === "POST") {
+      return { data: await meetings.endMeeting({ actor, groupId }) };
+    }
+    // POST /meeting/official -> ADMIN: Official dialogue <-> open call.
+    // `officialMode: true` restores the floor rule + transcription/translation;
+    // `officialMode: false` turns the room into a plain open group call.
+    if (rest[0] === "official" && method === "POST") {
+      return {
+        data: await svc.setOfficialMode({ actor, groupId, officialMode: body.officialMode === true }),
+      };
+    }
+    // POST /meeting/mute-all -> ADMIN: mute every guest at the SFU and broadcast it.
+    if (rest[0] === "mute-all" && method === "POST") {
+      return { data: await svc.muteAllGuests({ actor, groupId }) };
+    }
+    // POST /meeting/allow-mics -> ADMIN: restore guest microphone permissions at the SFU.
+    if (rest[0] === "allow-mics" && method === "POST") {
+      return { data: await svc.allowGuestMics({ actor, groupId }) };
+    }
+    throw new ApiError(405, "Method not allowed.");
   }
 
   // ---- typed messages (FLOOR-GATED) ----

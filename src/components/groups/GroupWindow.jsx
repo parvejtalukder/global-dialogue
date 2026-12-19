@@ -2,30 +2,35 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowDown,
   Ban,
   ChevronLeft,
   Ellipsis,
   Image as ImageIcon,
   LoaderCircle,
   Mic,
-  MicOff,
   MoveRight,
   Pencil,
+  Radio,
   Send,
   Settings,
-  Square,
   Timer,
   Trash2,
   UserMinus,
   Users,
+  Video,
   X,
 } from "lucide-react";
+
 import Drawer from "./Drawer";
+import MeetingPanel from "./MeetingPanel";
+import CaptionBoard from "./CaptionBoard";
 import MessageImage from "@/components/chat/MessageImage";
 import { readerText } from "@/lib/client/groupReducer";
 import { DELETED_MESSAGE_PLACEHOLDER, isDeletedMessage } from "@/lib/shared/messages";
 import { IMAGE_MAX_BYTES, IMAGE_SIZE_ERROR } from "@/lib/shared/limits";
-import { TURN_LIMIT_CHOICES_MS, turnCountdown, turnLimitLabel } from "@/lib/client/groupTimer";
+import { TURN_LIMIT_CHOICES_MS, turnLimitLabel } from "@/lib/client/groupTimer";
+import { meetingShellLayout } from "@/lib/client/meeting";
 import { connectionLabel } from "@/lib/client/realtimeSocket";
 
 const IMAGE_ACCEPT = "image/jpeg,image/png,image/webp";
@@ -55,16 +60,8 @@ const MemberAvatar = ({ name, photoURL, size = 24 }) => {
   );
 };
 
-const statusLabel = {
-  idle: "",
-  waiting: "Permission granted — waiting to start",
-  recording: "Speaking…",
-  finalizing: "Finalizing…",
-};
-
-// Text + image composer. It is rendered ONLY for the member who HOLDS THE FLOOR, because
-// posting into the room is the same privilege as speaking: the server refuses everyone
-// else, so a disabled box would only invite a click that can never succeed.
+// Text + image composer. It is rendered for every MEMBER: the show has no rigid floor hand-off
+// and the server translates a typed message exactly like a spoken turn.
 const GroupComposer = ({ sending, onSendText, onSendImage }) => {
   const [draft, setDraft] = useState("");
   const [file, setFile] = useState(null);
@@ -212,7 +209,7 @@ const GroupComposer = ({ sending, onSendText, onSendImage }) => {
       </form>
 
       <p className="mt-1 text-center text-[10px] text-slate-400">
-        You hold the floor — your message is translated for every member.
+        Your message is translated for every member.
       </p>
     </div>
   );
@@ -235,14 +232,11 @@ const GroupWindow = ({
   readerLanguage = "",
   languageBusy = false,
   languageNotice = "",
-  speakerStatus,
   speaking,
   busy,
   error,
   onClose,
   onLeave,
-  onRaise,
-  onLower,
   onStart,
   onStop,
   onGrant,
@@ -251,6 +245,8 @@ const GroupWindow = ({
   onRemove,
   onAssignAdmin,
   onDecide,
+  onRaiseHand,
+  onLowerHand,
   onRemoveHand,
   onClearHands,
   onSetTurnLimit,
@@ -263,7 +259,20 @@ const GroupWindow = ({
   isSystemAdmin,
   connectionStatus = "connected",
   recovered = 0,
+  // SHOW CONTROLS (moderator) + the host "mute all" / "allow mics" broadcast stamps.
+  officialMode = true,
+  muteAllAt = 0,
+  allowMicsAt = 0,
+  meetingInfo = null,
+  onSetOfficialMode,
+  onMuteAll,
+  onAllowGuestMics,
+  // Reported upward so the chat page can retire the leftmost list while the meeting is open.
+  onMeetingOpenChange,
 }) => {
+  // Unmounting the room (back to the list / another group) must never leave the page thinking a
+  // call is still on, otherwise the left sidebar would stay hidden for the next group.
+  useEffect(() => () => onMeetingOpenChange?.(false), [onMeetingOpenChange]);
   const [panel, setPanel] = useState(null); // null | "more" | "details" | "manage"
   const [confirm, setConfirm] = useState(null); // { kind: "leave" } | { kind: "remove", userId, name } | { kind: "delete", turnId }
   const [atBottom, setAtBottom] = useState(true);
@@ -273,6 +282,13 @@ const GroupWindow = ({
   const [editing, setEditing] = useState(null); // { turnId, text } | null
   const [editBusy, setEditBusy] = useState(false);
   const [editError, setEditError] = useState("");
+  // Video meeting panel. Rendered ONLY for the default group (group.meetingEnabled) - the
+  // server refuses meeting operations for every other group, so the control is hidden
+  // rather than shown-but-broken.
+  const [meetingOpen, setMeetingOpen] = useState(false);
+  // True while the user is CONNECTED to the meeting. The meeting then owns the microphone,
+  // so the chat footer retires its own Start/Stop speaking button (one unified mic).
+  const [meetingConnected, setMeetingConnected] = useState(false);
   const scrollRef = useRef(null);
   const bottomRef = useRef(null);
 
@@ -281,30 +297,22 @@ const GroupWindow = ({
   const hands = useMemo(() => detail?.hands || [], [detail]);
   const floor = useMemo(() => detail?.floor || { state: "idle", speakerId: null, turnId: null }, [detail]);
   const me = members.find((m) => m.userId === currentUserId);
-  const myHand = hands.some((h) => h.userId === currentUserId);
   const speakerId = floor.speakerId;
-  const speaker = members.find((m) => m.userId === speakerId);
+  // The room HOST (a group admin) is the stage's silent fallback after the floor holder, so a
+  // quiet show still frames the person running it instead of an arbitrary tile.
+  const hostMember = useMemo(() => members.find((m) => m.role === "groupAdmin") || null, [members]);
   const orderedHands = useMemo(() => [...hands].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0)), [hands]);
+
+  // THE SHOW LAYOUT. While the call is open the stage + Caption Board are the WHOLE surface:
+  // the text timeline and composer are not rendered (`meetingShellLayout`), so a live show never
+  // shows a chat panel or pops a phone keyboard. Closing the call restores the chat immediately.
+  const showMeeting = Boolean(group?.meetingEnabled) && meetingOpen;
+  const shell = meetingShellLayout({ meetingOpen: showMeeting });
 
   // What THIS member reads the room in. Locked to the saved profile language by the
   // hook — the room has no language selector — so the transcript simply renders in it.
   // `|| "en"` only covers the first paint before the hook has a group open.
   const readingLanguage = readerLanguage || "en";
-
-  // Live countdown for the per-turn duration cap. The server owns the absolute
-  // deadline; this timer only re-renders it. It runs ONLY while a recording turn
-  // has a deadline, so a room with the cap off never ticks.
-  const turnDeadline = floor?.turnDeadlineAt || null;
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  useEffect(() => {
-    if (!turnDeadline) return undefined;
-    /* eslint-disable react-hooks/set-state-in-effect -- resync when a new deadline appears, then tick */
-    setNowMs(Date.now());
-    /* eslint-enable react-hooks/set-state-in-effect */
-    const id = setInterval(() => setNowMs(Date.now()), 1000);
-    return () => clearInterval(id);
-  }, [turnDeadline]);
-  const countdown = useMemo(() => turnCountdown({ floor, nowMs }), [floor, nowMs]);
 
   // Values for the moderator's cap selector: the standard choices plus whatever a
   // custom value is actually stored (so the select never misrepresents the server).
@@ -314,17 +322,25 @@ const GroupWindow = ({
     [storedLimit]
   );
 
-  // Auto-scroll ONLY near the bottom; otherwise surface a new-updates indicator.
+  // Auto-scroll ONLY near the bottom; otherwise surface a new-updates indicator. While the show
+  // is open the timeline is unmounted, so the effect is dormant. When the chat RETURNS (meeting
+  // closed/left) it snaps to the latest without inventing a phantom "new update".
+  const wasChatVisibleRef = useRef(shell.chatVisible);
   useEffect(() => {
-    /* eslint-disable react-hooks/set-state-in-effect */
-    if (atBottom) {
+    if (!shell.chatVisible) {
+      wasChatVisibleRef.current = false;
+      return;
+    }
+    const returning = !wasChatVisibleRef.current;
+    wasChatVisibleRef.current = true;
+    if (returning || atBottom) {
       bottomRef.current?.scrollIntoView({ block: "end" });
       setNewUpdates(0);
+      if (returning && !atBottom) setAtBottom(true);
     } else {
       setNewUpdates((n) => n + 1);
     }
-    /* eslint-enable react-hooks/set-state-in-effect */
-  }, [turns, atBottom]);
+  }, [turns, atBottom, shell.chatVisible]);
 
   const onScroll = () => {
     const el = scrollRef.current;
@@ -383,6 +399,27 @@ const GroupWindow = ({
     void Promise.resolve(onDeleteMessage?.(turnId)).catch(() => {});
   };
 
+  // Meetings exist ONLY in the default Global Dialogue group. `showMeeting` is DERIVED, so
+  // no effect has to reset state: switching to a non-default room simply unmounts the panel
+  // (whose unmount cleanup disconnects the SFU room).
+  const meetingEnabled = Boolean(group?.meetingEnabled);
+
+  // SWITCHING ROOMS ends the call: the SFU connection belongs to one group, and the chat page's
+  // left list must come back. Kept ABOVE the loading return so hook order never changes.
+  const meetingGroupId = group?._id || "";
+  const previousMeetingGroupRef = useRef(meetingGroupId);
+  useEffect(() => {
+    if (previousMeetingGroupRef.current === meetingGroupId) return;
+    previousMeetingGroupRef.current = meetingGroupId;
+    /* eslint-disable react-hooks/set-state-in-effect -- group switch is an external event */
+    if (meetingOpen) {
+      setMeetingOpen(false);
+      setMeetingConnected(false);
+      onMeetingOpenChange?.(false);
+    }
+    /* eslint-enable react-hooks/set-state-in-effect */
+  }, [meetingGroupId, meetingOpen, onMeetingOpenChange]);
+
   if (!group) {
     return (
       <section className="flex min-w-0 flex-1 flex-col items-center justify-center bg-slate-50">
@@ -394,11 +431,76 @@ const GroupWindow = ({
 
   const isMember = Boolean(group.membership) || isAdmin;
   const iHoldFloor = speakerId === currentUserId;
+  // The meeting microphone is open to every member (no rigid floor hand-off); `canSpeak` only
+  // marks the moderator/floor holder for the stage badge.
+  const canSpeakInMeeting = iHoldFloor || isAdmin;
+  // Opening/closing the meeting also tells the chat page whether the leftmost list may return.
+  const openMeeting = () => {
+    setMeetingOpen(true);
+    onMeetingOpenChange?.(true);
+  };
+  // Closing the panel leaves the call, which must ALSO end the transcription turn cleanly.
+  const closeMeeting = () => {
+    setMeetingOpen(false);
+    setMeetingConnected(false);
+    onMeetingOpenChange?.(false);
+    if (meetingConnected) void onStop?.();
+  };
   const others = members.filter((m) => m.userId !== currentUserId);
 
   return (
-    <section className="flex h-dvh min-h-0 min-w-0 flex-1 flex-col bg-slate-50 md:h-full md:max-h-full">
-      <header className="flex items-center gap-1.5 border-b border-slate-200 bg-white px-1.5 py-1.5 sm:px-4 sm:py-2">
+    <section className="flex h-dvh min-h-0 min-w-0 flex-1 flex-col bg-slate-50 md:h-full md:max-h-full lg:flex-row">
+      {/* STAGE — clean, unobstructed video. On phones it is the top section (40dvh) and the
+          caption board fills the space BELOW it. From `lg` up it takes the remaining width. */}
+      {shell.stageVisible && (
+        <div className="order-1 flex h-[40dvh] min-h-[220px] shrink-0 flex-col bg-white lg:h-auto lg:min-h-0 lg:min-w-0 lg:flex-1">
+          <MeetingPanel
+            groupId={group._id}
+            groupName={group.name}
+            members={members}
+            turns={turns}
+            hands={orderedHands}
+            floorSpeakerId={speakerId}
+            hostSpeakerId={hostMember?.userId || null}
+            currentUserId={currentUserId}
+            readerLanguage={readingLanguage}
+            isAdmin={isAdmin}
+            canSpeak={canSpeakInMeeting}
+            speaking={speaking}
+            onStart={onStart}
+            onStop={onStop}
+            officialMode={officialMode}
+            muteAllAt={muteAllAt}
+            allowMicsAt={allowMicsAt}
+            meetingInfo={meetingInfo}
+            onRaiseHand={isMember ? onRaiseHand : undefined}
+            onLowerHand={isMember ? onLowerHand : undefined}
+            onRemoveHand={isAdmin ? onRemoveHand : undefined}
+            onClearHands={isAdmin ? onClearHands : undefined}
+            onGrantFloor={isAdmin ? onGrant : undefined}
+            onToggleOfficialMode={isAdmin ? onSetOfficialMode : undefined}
+            officialBusy={Boolean(busy)}
+            onMuteAll={isAdmin ? onMuteAll : undefined}
+            muteAllBusy={Boolean(busy)}
+            onAllowGuestMics={isAdmin ? onAllowGuestMics : undefined}
+            allowMicsBusy={Boolean(busy)}
+            onMeetingConnectedChange={setMeetingConnected}
+            onClose={closeMeeting}
+          />
+        </div>
+      )}
+
+      {/* RIGHT RAIL — while a show is open it is the Live Translation Caption Board (with the
+          reading-language pill) at FULL height; the chat is not rendered. `w-80` / `xl:w-96` /
+          `2xl:420px` on desktop; on phones it stacks under the stage. */}
+      <div
+        className={`order-2 flex min-h-0 min-w-0 flex-1 flex-col bg-slate-50 ${
+          shell.meetingOpen
+            ? "lg:w-80 lg:flex-none lg:border-l lg:border-slate-200 xl:w-96 2xl:w-[420px]"
+            : ""
+        }`}
+      >
+      <header className="flex shrink-0 items-center gap-1.5 border-b border-slate-200 bg-white px-1.5 py-1.5 sm:px-4 sm:py-2">
         <button
           type="button"
           onClick={onClose}
@@ -442,6 +544,33 @@ const GroupWindow = ({
             {connectionStatus === "connected" ? `Recovered ${recovered}` : connectionLabel(connectionStatus)}
           </span>
         )}
+        {/* VIDEO MEETING — only the default Global Dialogue group has meetings
+            (`group.meetingEnabled`, derived server-side from the canonical default). */}
+        {meetingEnabled && (
+          <button
+            type="button"
+            onClick={() => (meetingOpen ? closeMeeting() : openMeeting())}
+            aria-pressed={meetingOpen}
+            aria-label={meetingOpen ? "Close video meeting" : "Open video meeting"}
+            title={meetingInfo?.status === "live" ? "Virtual Show is live — click to join" : "Video meeting"}
+            className={`relative flex h-11 w-11 items-center justify-center rounded-xl focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+              meetingOpen
+                ? "bg-amber-100 text-amber-700"
+                : meetingInfo?.status === "live"
+                ? "bg-rose-50 text-rose-600 hover:bg-rose-100"
+                : "text-slate-600 hover:bg-slate-100"
+            }`}
+          >
+            <Video className="h-5 w-5" />
+            {(meetingOpen || meetingInfo?.status === "live") && (
+              <span
+                className={`absolute right-1.5 top-1.5 h-2.5 w-2.5 rounded-full ${
+                  meetingOpen ? "bg-emerald-500" : "animate-pulse bg-rose-500"
+                }`}
+              />
+            )}
+          </button>
+        )}
         <button
           type="button"
           onClick={() => setPanel("more")}
@@ -452,71 +581,67 @@ const GroupWindow = ({
         </button>
       </header>
 
+      {meetingEnabled && !meetingOpen && meetingInfo?.status === "live" && (
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-amber-200 bg-gradient-to-r from-amber-50 via-rose-50/60 to-amber-50 px-3 py-2 sm:px-6">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-rose-100 text-rose-600">
+              <Radio className="h-3.5 w-3.5 animate-pulse" aria-hidden="true" />
+            </span>
+            <p className="truncate text-xs font-semibold text-slate-800">
+              Virtual Show is live
+              {Array.isArray(meetingInfo?.participants) && meetingInfo.participants.length > 0
+                ? ` · ${meetingInfo.participants.length} participant${
+                    meetingInfo.participants.length === 1 ? "" : "s"
+                  } in call`
+                : ""}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={openMeeting}
+            className="flex shrink-0 items-center gap-1.5 rounded-xl bg-amber-500 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-amber-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+          >
+            <Video className="h-3.5 w-3.5" aria-hidden="true" />
+            Join Show
+          </button>
+        </div>
+      )}
+
       {languageNotice && (
         <p
           role="status"
           aria-live="polite"
-          className="border-b border-slate-200 bg-amber-50/70 px-3 py-1 text-center text-[11px] font-medium text-amber-700 sm:px-6"
+          className="shrink-0 border-b border-slate-200 bg-amber-50/70 px-3 py-1 text-center text-[11px] font-medium text-amber-700 sm:px-6"
         >
           {languageNotice}
         </p>
       )}
 
-      {/* Compact current-speaker area */}
-      <div className="border-b border-slate-200 bg-white px-3 py-2 sm:px-6">
-        <div className="mx-auto flex max-w-3xl items-center gap-3">
-          {speakerId ? (
-            <>
-              <MemberAvatar name={speaker?.displayName || "?"} photoURL={speaker?.photoURL} size={40} />
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-sm font-semibold text-slate-800">
-                  {speaker?.displayName || "Member"}
-                  {speakerId === currentUserId ? " (you)" : ""}
-                </p>
-                <p className="truncate text-[11px] text-slate-500">
-                  {speakerId === currentUserId
-                    ? statusLabel[speakerStatus] || "Waiting"
-                    : floor.state === "recording"
-                    ? "Speaking…"
-                    : "Waiting to start"}
-                </p>
-              </div>
-              {floor.state === "recording" && (
-                <span className="flex items-center gap-1 text-[11px] font-medium text-rose-600">
-                  <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-rose-500" /> live
-                </span>
-              )}
-              {countdown.active && (
-                <span
-                  role="timer"
-                  title="Time left for this turn"
-                  className={`flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold tabular-nums ${
-                    countdown.expired
-                      ? "bg-rose-100 text-rose-700"
-                      : countdown.warning
-                      ? "bg-amber-100 text-amber-700"
-                      : "bg-slate-100 text-slate-600"
-                  }`}
-                >
-                  <Timer className="h-3 w-3" aria-hidden="true" />
-                  {countdown.expired ? "Time's up" : countdown.label}
-                </span>
-              )}
-            </>
-          ) : (
-            <p className="text-sm text-slate-500">No one is speaking.</p>
-          )}
-        </div>
-      </div>
+      {/* LIVE TRANSLATION CAPTION BOARD — the ONLY reading surface while a show is open. It takes
+          the FULL remaining height of the right rail (desktop) and the full remaining space under
+          the stage (mobile): `flex-1 min-h-0`, never a capped strip. */}
+      {shell.captionBoardExpanded && (
+        <CaptionBoard
+          turns={turns}
+          members={members}
+          currentUserId={currentUserId}
+          readerLanguage={readingLanguage}
+          officialMode={officialMode}
+          groupName={group.name}
+          className="min-h-0 flex-1"
+        />
+      )}
 
       {error && (
-        <p className="mx-auto mt-2 max-w-3xl px-4 text-center text-xs text-rose-600" role="alert">
+        <p className="mx-auto mt-2 max-w-3xl shrink-0 px-4 text-center text-xs text-rose-600" role="alert">
           {error}
         </p>
       )}
 
 
-      {/* Conversation */}
+      {/* TEXT CHAT — rendered ONLY when the call is closed. While a show is open the rail is the
+          Virtual Show + Caption Board alone: no timeline, no composer, no mobile keyboard. */}
+      {shell.chatVisible && (
       <div ref={scrollRef} onScroll={onScroll} className="relative min-h-0 flex-1 overflow-y-auto px-3 py-4 sm:px-6">
         <div className="mx-auto flex max-w-3xl flex-col gap-3">
           {turns.length === 0 && <p className="py-10 text-center text-sm text-slate-400">No messages yet.</p>}
@@ -660,79 +785,31 @@ const GroupWindow = ({
           <div ref={bottomRef} />
         </div>
       </div>
+      )}
 
-      {!atBottom && newUpdates > 0 && (
+      {shell.chatVisible && !atBottom && newUpdates > 0 && (
         <button
           type="button"
           onClick={jumpToLatest}
-          className="mx-auto mb-1 rounded-full bg-slate-900/85 px-3 py-1.5 text-xs font-semibold text-white shadow focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+          className="mx-auto mb-1 flex items-center gap-1 rounded-full bg-slate-900/85 px-3 py-1.5 text-xs font-semibold text-white shadow focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
         >
-          {newUpdates} new update{newUpdates === 1 ? "" : "s"} ↓
+          {newUpdates} new update{newUpdates === 1 ? "" : "s"}
+          <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
         </button>
       )}
 
-      {/* Meet-style bottom bar */}
+      {/* Bottom bar — the text composer exists ONLY when the call is closed, so a live show can
+          never surface a chat send bar (or a phone keyboard). */}
+      {shell.composerVisible && (
       <footer className="border-t border-slate-200 bg-white px-3 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:px-6">
-        {/* The composer appears ONLY for the member who holds the floor: posting is the
-            same privilege as speaking, and the server enforces it again on every write. */}
-        {iHoldFloor && (
+        {isMember && (
           <GroupComposer
             sending={sendingMessage}
             onSendText={onSendMessage}
             onSendImage={onSendMessageImage}
           />
         )}
-        {!speakerId && (myHand || hands.length > 0) && (
-          <p className="mx-auto mb-2 max-w-3xl text-center text-[11px] text-slate-500">
-            {myHand ? "Your hand is raised — waiting for the floor." : `${hands.length} member(s) waiting to speak.`}
-          </p>
-        )}
         <div className="mx-auto flex max-w-3xl items-center gap-2">
-          {myHand ? (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={onLower}
-              className="flex min-h-11 items-center gap-2 rounded-xl bg-slate-100 px-4 text-sm font-semibold text-slate-700 hover:bg-slate-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 disabled:opacity-50"
-            >
-              <MicOff className="h-5 w-5" /> Lower hand
-            </button>
-          ) : (
-            <button
-              type="button"
-              disabled={busy || iHoldFloor || speakerStatus === "finalizing"}
-              onClick={onRaise}
-              className="flex min-h-11 items-center gap-2 rounded-xl bg-slate-100 px-4 text-sm font-semibold text-slate-700 hover:bg-slate-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 disabled:opacity-50"
-            >
-              <MicOff className="h-5 w-5" /> Raise hand
-            </button>
-          )}
-
-          {iHoldFloor && !speaking && (
-            <button
-              type="button"
-              disabled={busy || speakerStatus === "finalizing"}
-              onClick={onStart}
-              className="flex min-h-11 items-center gap-2 rounded-xl bg-emerald-600 px-4 text-sm font-semibold text-white hover:bg-emerald-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300 disabled:opacity-50"
-            >
-              <Mic className="h-5 w-5" /> Start speaking
-            </button>
-          )}
-          {speaking && (
-            <button
-              type="button"
-              onClick={onStop}
-              className="flex min-h-11 items-center gap-2 rounded-xl bg-rose-600 px-4 text-sm font-semibold text-white hover:bg-rose-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-300"
-            >
-              <Square className="h-5 w-5" /> Stop
-            </button>
-          )}
-          {!iHoldFloor && !speaking && (
-            <span className="hidden px-2 text-[11px] text-slate-400 sm:inline">
-              {myHand ? "Waiting for your turn" : "One speaker at a time"}
-            </span>
-          )}
-
           <button
             type="button"
             onClick={() => setPanel("more")}
@@ -743,6 +820,8 @@ const GroupWindow = ({
           </button>
         </div>
       </footer>
+      )}
+      </div>
 
 
       {/* Details drawer: participants + rules */}

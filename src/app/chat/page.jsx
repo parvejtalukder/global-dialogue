@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import ChatSidebar from "@/components/chat/ChatSidebar";
 import ChatWindow from "@/components/chat/ChatWindow";
 import DeleteMessageDialog from "@/components/chat/DeleteMessageDialog";
@@ -68,6 +68,12 @@ const Chat = () => {
   const isSystemAdmin = isSystemAdminUser(user);
   const groups = useGroups({ socket, dbUser, isSystemAdmin });
 
+  // The video meeting, when open, takes over the workspace: the leftmost list (users &
+  // conversations) is hidden so the stage + chat rail get the whole screen. `meetingEnabled`
+  // is part of the condition, so switching to another group restores the list immediately.
+  const [meetingOpen, setMeetingOpen] = useState(false);
+  const meetingWorkspaceOpen = Boolean(meetingOpen && groups.selected?.meetingEnabled);
+
   useEffect(() => {
     if (!loading && dbUser?._id) void groups.loadGroups();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -96,7 +102,12 @@ const Chat = () => {
 
       <main className="h-dvh min-h-[480px] w-full bg-slate-50 md:p-4 lg:p-6">
         <div className="mx-auto flex h-full max-w-[1600px] overflow-hidden border-slate-200 bg-white md:rounded-2xl md:border md:shadow-sm">
+          {/* During an active call the leftmost list (people + conversations) is RETIRED so the
+              clean video stage and the right-side caption/chat rail get the whole workspace. It
+              returns the moment the meeting is closed or another group is opened. */}
+          {!meetingWorkspaceOpen && (
           <ChatSidebar
+            meetingActive={meetingWorkspaceOpen}
             mobileChatOpen={mobileChatOpen}
             listHidden={isListHidden({ mobileChatOpen, groupSelected: Boolean(groups.selected) })}
             activeTab={activeTab}
@@ -125,6 +136,7 @@ const Chat = () => {
             groupsRequestingIds={groups.requestingIds}
             groupsRequestError={groups.requestError}
           />
+          )}
 
           {groups.selected ? (
             <GroupWindow
@@ -137,14 +149,11 @@ const Chat = () => {
               readerLanguage={groups.readerLanguage}
               languageBusy={groups.languageBusy}
               languageNotice={groups.languageNotice}
-              speakerStatus={groups.speakerStatus}
               speaking={groups.speaking}
               busy={groups.busy}
               error={groups.error}
               onClose={groups.close}
               onLeave={groups.leave}
-              onRaise={groups.raiseHand}
-              onLower={groups.lowerHand}
               onStart={groups.startSpeaking}
               onStop={groups.stopSpeaking}
               onGrant={groups.grantFloor}
@@ -153,6 +162,8 @@ const Chat = () => {
               onRemove={groups.removeMember}
               onAssignAdmin={groups.assignAdmin}
               onDecide={groups.decideJoinRequest}
+              onRaiseHand={groups.raiseHand}
+              onLowerHand={groups.lowerHand}
               onRemoveHand={groups.removeHand}
               onClearHands={groups.clearHands}
               onSetTurnLimit={groups.setTurnLimit}
@@ -164,6 +175,14 @@ const Chat = () => {
               deletingMessageId={groups.deletingMessageId}
               connectionStatus={groups.connectionStatus}
               recovered={groups.recovered}
+              officialMode={groups.officialMode}
+              muteAllAt={groups.muteAllAt}
+              allowMicsAt={groups.allowMicsAt}
+              meetingInfo={groups.meetingInfo}
+              onSetOfficialMode={groups.setOfficialMode}
+              onMuteAll={groups.muteAllGuests}
+              onAllowGuestMics={groups.allowGuestMics}
+              onMeetingOpenChange={setMeetingOpen}
             />
           ) : (
             <ChatWindow
