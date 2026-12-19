@@ -143,8 +143,10 @@ export const buildParticipantMetadata = ({ displayName, photoURL, language, canS
 // refresh and never forces a reconnect. Official mode is instead enforced at the SFU with
 // `UpdateParticipant` (see livekitAdmin.updateParticipant), which narrows the allowed sources for
 // a participant who does not hold the floor. An open call grants the microphone to everyone.
+export const DEFAULT_PUBLISH_SOURCES = ["camera", "microphone", "screen_share", "screen_share_audio"];
+
 export const publishSourcesFor = ({ officialMode, canSpeak } = {}) =>
-  officialMode === true && !canSpeak ? ["camera"] : ["camera", "microphone"];
+  officialMode === true && !canSpeak ? ["camera"] : [...DEFAULT_PUBLISH_SOURCES];
 
 // A joinable participant token.
 //
@@ -190,7 +192,7 @@ export const mintParticipantToken = ({
         canPublishData: true,
         // Native voice + video travel over the SFU. The microphone is ALSO the transcription
         // input, driven by the single floor-gated mic in the meeting controls.
-        canPublishSources: ["camera", "microphone"],
+        canPublishSources: [...DEFAULT_PUBLISH_SOURCES],
       },
     },
   });

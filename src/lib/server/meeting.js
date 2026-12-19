@@ -412,6 +412,42 @@ export const createMeetingService = ({
     return { muted, skipped, room };
   }
 
+  // RESTORE GUEST MICROPHONES at the SFU after a "Mute all guests" sweep.
+  async function allowGuestMics({ groupId } = {}) {
+    if (typeof updateParticipantPermissions !== "function" || typeof listParticipants !== "function") {
+      return { restored: 0, unsupported: true };
+    }
+    const room = roomNameFor(groupId);
+    let listed;
+    try {
+      listed = await listParticipants({ room });
+    } catch {
+      return { restored: 0, failed: true };
+    }
+    if (!listed?.ok) return { restored: 0, skippedReason: "sfu_unavailable" };
+
+    const fullSources = publishSourcesFor({ officialMode: false, canSpeak: true });
+    const targets = (listed.participants || [])
+      .map((participant) => String(participant?.identity || ""))
+      .filter(Boolean);
+    const results = await Promise.all(
+      targets.map(async (identity) => {
+        try {
+          const result = await updateParticipantPermissions({
+            room,
+            identity,
+            sources: fullSources,
+          });
+          return Boolean(result?.ok);
+        } catch {
+          return false;
+        }
+      })
+    );
+    const restored = results.filter(Boolean).length;
+    return { restored, room };
+  }
+
   return {
     getMeeting,
     issueMeetingToken,
@@ -419,8 +455,9 @@ export const createMeetingService = ({
     revokeParticipant,
     // Official dialogue <-> open call: enforce the mode at the SFU.
     syncOfficialMode,
-    // Moderator: revoke every guest microphone in one sweep.
+    // Moderator: revoke every guest microphone in one sweep, or restore them.
     muteAllGuests,
+    allowGuestMics,
     // Exposed for callers/tests that need the gate on its own.
     assertMeetingGroup,
   };

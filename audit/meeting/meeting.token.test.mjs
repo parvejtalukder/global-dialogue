@@ -47,8 +47,13 @@ test("participant token carries the joinable room grant and the server identity"
   assert.equal(claims.payload.video.room, "group-abc");
   assert.equal(claims.payload.video.canPublish, true);
   assert.equal(claims.payload.video.canSubscribe, true);
-  // AUDIO + VIDEO: the SFU carries the floor speaker's native voice and everyone's camera.
-  assert.deepEqual(claims.payload.video.canPublishSources, ["camera", "microphone"]);
+  // AUDIO + VIDEO + SCREEN SHARE: the SFU carries voice, camera, and screen presentations.
+  assert.deepEqual(claims.payload.video.canPublishSources, [
+    "camera",
+    "microphone",
+    "screen_share",
+    "screen_share_audio",
+  ]);
   assert.equal(claims.payload.video.roomAdmin, undefined, "a participant is NOT an admin");
   assert.ok(claims.payload.exp > claims.payload.iat);
   assert.ok(claims.payload.jti, "a unique id is always present");

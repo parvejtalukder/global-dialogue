@@ -2,11 +2,9 @@
 
 /* eslint-disable react-hooks/refs --
  * This panel is a thin IMPERATIVE bridge to `livekit-client`. It renders the hook's state
- * and forwards the hook's imperative callbacks (`setAudioHost`, `attachCamera`), which are
- * deliberately backed by refs to the live `Room` and to the media elements the SDK attaches
- * into. The compiler rule cannot see through the SDK and therefore treats the whole
- * `meeting` object as ref-tainted, even though EVERY real ref access happens inside an
- * effect or a DOM callback - never during render. Scoped to this file on purpose.
+ * and forwards the hook's imperative callbacks (`setAudioHost`, `attachCamera`,
+ * `attachScreenShare`), which are deliberately backed by refs to the live `Room` and to the
+ * media elements the SDK attaches into.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -14,27 +12,45 @@ import {
   Captions,
   ChevronLeft,
   ChevronRight,
+  Clock,
+  Hand,
+  LayoutGrid,
   LoaderCircle,
+  Maximize2,
   Mic,
   MicOff,
+  Minimize2,
+  MonitorOff,
+  MonitorUp,
   PhoneOff,
   Pin,
   Radio,
+  Search,
   ShieldCheck,
   ShieldOff,
+  SlidersHorizontal,
+  Smile,
   Users,
   Video,
   VideoOff,
+  Volume2,
   VolumeX,
+  Wifi,
   X,
 } from "lucide-react";
 import useGroupMeeting from "@/hooks/useGroupMeeting";
 import apiFetch from "@/utils/apiFetch";
 import {
   MEETING_BUBBLE_PAGE_SIZE,
+  MEETING_LAYOUT_MODES,
+  MEETING_PAGE_SIZE,
   MEETING_STATUS,
+  REACTION_EMOJIS,
   UNIFIED_MIC_START_TIMEOUT_MS,
+  buildCaptionFeed,
+  buildMeetingWindow,
   buildSpotlightLayout,
+  formatMeetingDuration,
   isSpeakingParticipant,
   meetingStatusLabel,
   officialModeLabel,
@@ -65,27 +81,50 @@ const PersonAvatar = ({ name, photoURL, size = 48 }) => {
   );
 };
 
-// ONE participant tile. The media element is ATTACHED by an effect through the hook's
-// imperative `attach` callback: `livekit-client` owns the track, and attaching it into a
-// stable host avoids re-creating <video> elements on every render.
+// Connection quality pill (shown when poor/lost so users understand audio/video hiccups).
+const QualityIndicator = ({ quality }) => {
+  if (!quality || quality === "unknown" || quality === "excellent") return null;
+  if (quality === "good") {
+    return <Wifi className="h-3 w-3 shrink-0 text-emerald-300" aria-label="Good connection" />;
+  }
+  return (
+    <span
+      className="inline-flex items-center gap-0.5 rounded bg-rose-500/85 px-1 py-0.5 text-[9px] font-bold uppercase text-white"
+      title={`Connection quality: ${quality}`}
+    >
+      <Wifi className="h-2.5 w-2.5" aria-hidden="true" />
+      {quality === "lost" ? "Lost" : "Weak"}
+    </span>
+  );
+};
+
+// ONE participant tile (used in both Spotlight bubbles strip and Grid gallery view).
+// Keyed on `cameraTrackSid` so unrelated room events never detach/flicker the <video>.
 const MediaTile = ({
   participant,
-  attach,
-  revision,
+  attachCamera,
+  mirrorLocal = true,
   speaking,
   isFloorHolder,
   isSpotlighted,
+  handRaised = false,
+  latestReaction = null,
+  tall = false,
   onSpotlight,
 }) => {
   const hostRef = useRef(null);
-  // Derived, not state: the fallback avatar follows the participant's published camera.
-  // Keeping this out of state means the attach effect never calls setState.
   const showFallback = !participant.cameraEnabled;
+  const mirrorClass = participant.isLocal && mirrorLocal ? " -scale-x-100" : "";
+  const trackSid = participant.cameraTrackSid || "";
 
   useEffect(() => {
     const host = hostRef.current;
-    if (!host) return undefined;
-    const detach = attach?.(participant.identity, host);
+    if (!host || !trackSid) return undefined;
+    const detach = attachCamera?.(
+      participant.identity,
+      host,
+      `h-full w-full object-cover${mirrorClass}`
+    );
     return () => {
       try {
         detach?.();
@@ -93,34 +132,61 @@ const MediaTile = ({
         // ignore
       }
     };
-  }, [attach, participant.identity, revision]);
+  }, [attachCamera, participant.identity, trackSid, mirrorClass]);
 
   return (
     <div
-      className={`relative overflow-hidden rounded-xl border-2 bg-slate-900 transition ${
+      className={`group relative overflow-hidden rounded-xl border-2 bg-slate-900 transition ${
         speaking
-          ? "border-amber-400 ring-2 ring-amber-200"
+          ? "border-amber-400 ring-2 ring-amber-200/80"
           : isSpotlighted
           ? "border-indigo-400"
-          : "border-slate-200"
+          : "border-slate-200/80"
       }`}
     >
-      <div ref={hostRef} className="aspect-video w-full bg-slate-900" />
+      <div ref={hostRef} className={`${tall ? "aspect-video min-h-[120px]" : "aspect-video"} w-full bg-slate-900`} />
       {showFallback && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2">
-          <PersonAvatar name={participant.name} photoURL={participant.photoURL} size={44} />
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 bg-gradient-to-b from-slate-800 to-slate-900">
+          <PersonAvatar name={participant.name} photoURL={participant.photoURL} size={tall ? 52 : 40} />
           <span className="max-w-[90%] truncate text-[11px] font-semibold text-slate-200">
             {participant.name}
           </span>
         </div>
       )}
-      <div className="absolute inset-x-0 bottom-0 flex items-center gap-1 bg-gradient-to-t from-black/75 to-transparent px-1.5 py-1">
+
+      {/* Top badges: Hand Raised + Reaction + Screen Share */}
+      <div className="pointer-events-none absolute inset-x-1.5 top-1.5 flex items-start justify-between gap-1">
+        <div className="flex items-center gap-1">
+          {handRaised && (
+            <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-400 px-1.5 py-0.5 text-[9px] font-bold text-amber-950 shadow">
+              <Hand className="h-2.5 w-2.5" aria-hidden="true" />
+              Hand
+            </span>
+          )}
+          {participant.screenShareEnabled && (
+            <span className="inline-flex items-center gap-0.5 rounded-full bg-sky-500 px-1.5 py-0.5 text-[9px] font-bold text-white shadow">
+              <MonitorUp className="h-2.5 w-2.5" aria-hidden="true" />
+              Presenting
+            </span>
+          )}
+        </div>
+        {latestReaction && (
+          <span className="animate-bounce rounded-full bg-black/65 px-1.5 py-0.5 text-sm shadow backdrop-blur-sm">
+            {latestReaction.emoji}
+          </span>
+        )}
+      </div>
+
+      <div className="absolute inset-x-0 bottom-0 flex items-center gap-1 bg-gradient-to-t from-black/80 via-black/35 to-transparent px-1.5 py-1">
         <span className="min-w-0 flex-1 truncate text-[11px] font-semibold text-white">
           {participant.name}
           {participant.isLocal ? " (you)" : ""}
         </span>
+        <QualityIndicator quality={participant.connectionQuality} />
         {isFloorHolder && (
-          <span className="rounded bg-amber-400 px-1 text-[9px] font-bold uppercase text-amber-950">floor</span>
+          <span className="rounded bg-amber-400 px-1 text-[9px] font-bold uppercase text-amber-950">
+            floor
+          </span>
         )}
         {speaking && (
           <span className="rounded bg-emerald-400 px-1 text-[9px] font-bold uppercase text-emerald-950">
@@ -136,7 +202,9 @@ const MediaTile = ({
           type="button"
           onClick={() => onSpotlight?.(isSpotlighted ? null : participant.identity)}
           aria-label={isSpotlighted ? "Remove spotlight" : `Spotlight ${participant.name}`}
-          className={`shrink-0 rounded p-0.5 ${isSpotlighted ? "text-indigo-300" : "text-slate-300 hover:text-white"}`}
+          className={`shrink-0 rounded p-0.5 transition ${
+            isSpotlighted ? "text-indigo-300" : "text-slate-300 hover:text-white"
+          }`}
         >
           <Pin className="h-3 w-3" />
         </button>
@@ -145,26 +213,36 @@ const MediaTile = ({
   );
 };
 
-// BIG SPOTLIGHT STAGE (Google-Meet style). One participant, large, with a STABLE media host:
-// switching speakers re-attaches the new track in place (no remount, no blink) and the frame
-// transitions smoothly. `object-contain` keeps faces uncropped on a big stage.
+// BIG SPOTLIGHT STAGE. Supports camera OR screen share (`screenShareTrackSid`), stable attachment
+// (no flicker on unrelated room events), floating reaction overlay, and optional fullscreen CC.
 const SpotlightStage = ({
   participant,
-  attach,
-  revision,
+  attachCamera,
+  attachScreenShare,
+  mirrorLocal = true,
   speaking,
   isFloorHolder,
   isPinned,
+  handRaised = false,
+  reactions = [],
+  stageCaption = null,
   onTogglePin,
 }) => {
   const hostRef = useRef(null);
   const identity = participant?.identity ?? "";
-  const showFallback = !participant || !participant.cameraEnabled;
+  const presenting = Boolean(participant?.screenShareEnabled && participant?.screenShareTrackSid);
+  const activeTrackSid = presenting
+    ? participant?.screenShareTrackSid || ""
+    : participant?.cameraTrackSid || "";
+  const showFallback = !participant || (!presenting && !participant.cameraEnabled);
+  const mirrorClass = !presenting && participant?.isLocal && mirrorLocal ? " -scale-x-100" : "";
 
   useEffect(() => {
     const host = hostRef.current;
-    if (!host || !identity) return undefined;
-    const detach = attach?.(identity, host, "h-full w-full object-contain");
+    if (!host || !identity || !activeTrackSid) return undefined;
+    const detach = presenting
+      ? attachScreenShare?.(identity, host, "h-full w-full object-contain")
+      : attachCamera?.(identity, host, `h-full w-full object-contain${mirrorClass}`);
     return () => {
       try {
         detach?.();
@@ -172,16 +250,18 @@ const SpotlightStage = ({
         // ignore
       }
     };
-  }, [attach, identity, revision]);
+  }, [attachCamera, attachScreenShare, identity, activeTrackSid, presenting, mirrorClass]);
 
   return (
     <div
-      className={`relative flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-2xl border-2 bg-slate-900 transition-all duration-300 ease-in-out ${
-        speaking
+      className={`relative flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-2xl border-2 bg-slate-950 transition-all duration-300 ease-in-out ${
+        presenting
+          ? "border-sky-400 shadow-[0_0_0_3px_rgba(56,189,248,0.28)]"
+          : speaking
           ? "border-amber-400 shadow-[0_0_0_3px_rgba(251,191,36,0.35)]"
           : isFloorHolder
           ? "border-amber-300/80"
-          : "border-slate-700"
+          : "border-slate-800"
       }`}
     >
       <div ref={hostRef} className="absolute inset-0 transition-opacity duration-300 ease-in-out" />
@@ -195,8 +275,60 @@ const SpotlightStage = ({
         </div>
       )}
 
+      {/* Top status badges */}
       {participant && (
-        <div className="absolute inset-x-0 bottom-0 flex items-center gap-2 bg-gradient-to-t from-black/80 via-black/25 to-transparent px-3 py-2">
+        <div className="pointer-events-none absolute inset-x-3 top-3 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            {presenting && (
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-sky-500/90 px-2.5 py-1 text-[11px] font-semibold text-white shadow backdrop-blur-sm">
+                <MonitorUp className="h-3.5 w-3.5" aria-hidden="true" />
+                Presenting: {participant.name}
+              </span>
+            )}
+            {handRaised && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-amber-400 px-2.5 py-1 text-[11px] font-bold text-amber-950 shadow">
+                <Hand className="h-3.5 w-3.5" aria-hidden="true" />
+                Hand raised
+              </span>
+            )}
+          </div>
+          <QualityIndicator quality={participant.connectionQuality} />
+        </div>
+      )}
+
+      {/* Floating emoji reactions */}
+      {reactions.length > 0 && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-4 bottom-14 flex items-end justify-end gap-2 overflow-hidden"
+        >
+          {reactions.map((item, idx) => (
+            <div
+              key={item.id}
+              style={{ marginRight: `${(idx % 4) * 14}px` }}
+              className="animate-meeting-reaction flex flex-col items-center gap-0.5"
+            >
+              <span className="text-3xl drop-shadow-md">{item.emoji}</span>
+              <span className="max-w-[90px] truncate rounded-full bg-black/65 px-1.5 py-0.5 text-[10px] font-medium text-white backdrop-blur-sm">
+                {item.senderName}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Optional live caption bar (shown ONLY when user toggles CC or enters fullscreen) */}
+      {stageCaption && (
+        <div className="pointer-events-none absolute inset-x-4 bottom-12 flex justify-center">
+          <div className="max-w-xl rounded-xl bg-black/75 px-3.5 py-2 text-center text-xs leading-5 text-white shadow-lg backdrop-blur-md">
+            <span className="mr-1.5 font-bold text-amber-300">{stageCaption.speaker}:</span>
+            <span>{stageCaption.text}</span>
+          </div>
+        </div>
+      )}
+
+      {participant && (
+        <div className="absolute inset-x-0 bottom-0 flex items-center gap-2 bg-gradient-to-t from-black/85 via-black/35 to-transparent px-3 py-2">
           <span className="min-w-0 flex-1 truncate text-sm font-semibold text-white">
             {participant.name}
             {participant.isLocal ? " (you)" : ""}
@@ -211,6 +343,11 @@ const SpotlightStage = ({
               speaking
             </span>
           )}
+          {participant.micEnabled ? (
+            <Mic className="h-4 w-4 shrink-0 text-emerald-300" aria-label="Microphone on" />
+          ) : (
+            <MicOff className="h-4 w-4 shrink-0 text-slate-400" aria-label="Muted" />
+          )}
           {participant.cameraEnabled ? (
             <Video className="h-4 w-4 shrink-0 text-emerald-300" aria-label="Camera on" />
           ) : (
@@ -222,7 +359,7 @@ const SpotlightStage = ({
             aria-label={isPinned ? "Stop pinning this speaker" : "Pin this speaker to the stage"}
             title={isPinned ? "Stop pinning this speaker" : "Pin this speaker to the stage"}
             className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors ${
-              isPinned ? "bg-indigo-500/80 text-white" : "text-slate-300 hover:bg-white/10"
+              isPinned ? "bg-indigo-500/85 text-white" : "text-slate-300 hover:bg-white/10"
             }`}
           >
             <Pin className="h-4 w-4" />
@@ -233,14 +370,75 @@ const SpotlightStage = ({
   );
 };
 
+// Pre-join camera preview tile (local Green Room). Cleans up its MediaStream on close/join.
+const PreJoinPreview = ({ enabled, mirror = true, displayName, photoURL }) => {
+  const videoRef = useRef(null);
+  const [previewError, setPreviewError] = useState("");
+
+  useEffect(() => {
+    if (!enabled) return undefined;
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+      return undefined;
+    }
+    const videoEl = videoRef.current;
+    let cancelled = false;
+    let stream = null;
+    navigator.mediaDevices
+      .getUserMedia({ video: { facingMode: "user" }, audio: false })
+      .then((mediaStream) => {
+        if (cancelled) {
+          mediaStream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        stream = mediaStream;
+        setPreviewError("");
+        if (videoEl) {
+          videoEl.srcObject = mediaStream;
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setPreviewError("Camera preview unavailable");
+      });
+    return () => {
+      cancelled = true;
+      if (stream) stream.getTracks().forEach((t) => t.stop());
+      if (videoEl) videoEl.srcObject = null;
+    };
+  }, [enabled]);
+
+  return (
+    <div className="relative aspect-video w-full max-w-xs overflow-hidden rounded-2xl border border-slate-200 bg-slate-900 shadow-inner">
+      {enabled && !previewError ? (
+        <video
+          ref={videoRef}
+          autoPlay
+          muted
+          playsInline
+          className={`h-full w-full object-cover ${mirror ? "-scale-x-100" : ""}`}
+        />
+      ) : (
+        <div className="flex h-full w-full flex-col items-center justify-center gap-2">
+          <PersonAvatar name={displayName} photoURL={photoURL} size={56} />
+          <span className="text-[11px] font-medium text-slate-300">
+            {previewError || "Camera off"}
+          </span>
+        </div>
+      )}
+    </div>
+  );
+};
+
 const MeetingPanel = ({
   groupId = "",
   groupName = "",
   members = [],
+  turns = [],
+  hands = [],
   floorSpeakerId = null,
   // The room's host (a group admin), used only as a SILENT-ROOM spotlight fallback.
   hostSpeakerId = null,
   currentUserId = "",
+  readerLanguage = "en",
   isAdmin = false,
   canSpeak = false,
   // Unified mic: audio publishing + (in Live Show mode) live transcription.
@@ -249,13 +447,23 @@ const MeetingPanel = ({
   onStop,
   // SHOW MODE: `true` = Live Show (transcribed + translated), `false` = pre-show lobby.
   officialMode = true,
-  // Host-driven "mute all guests" stamp (increments on every broadcast).
+  // Host-driven "mute all guests" / "allow guests" stamps.
   muteAllAt = 0,
-  // Moderator actions (server re-authorizes each one).
+  allowMicsAt = 0,
+  // Pre-join live meeting snapshot (participants already in the room).
+  meetingInfo = null,
+  // Hand-queue & moderation callbacks.
+  onRaiseHand,
+  onLowerHand,
+  onRemoveHand,
+  onClearHands,
+  onGrantFloor,
   onToggleOfficialMode,
   officialBusy = false,
   onMuteAll,
   muteAllBusy = false,
+  onAllowGuestMics,
+  allowMicsBusy = false,
   onMeetingConnectedChange,
   onClose,
 }) => {
@@ -271,26 +479,81 @@ const MeetingPanel = ({
   const micPlan = resolveUnifiedMic({ participant: true, micOn: meeting.micEnabled, officialMode });
   const micOn = Boolean(micPlan.on);
   const micLive = micOn && Boolean(speaking);
+
+  // Interactive UI states
+  const [layoutMode, setLayoutMode] = useState(MEETING_LAYOUT_MODES.SPOTLIGHT);
   const [bubblePage, setBubblePage] = useState(0);
   const [bubblePageSize, setBubblePageSize] = useState(MEETING_BUBBLE_PAGE_SIZE.desktop);
+  const [gridPage, setGridPage] = useState(0);
+  const [gridPageSize, setGridPageSize] = useState(MEETING_PAGE_SIZE.desktop);
   const [spotlightId, setSpotlightId] = useState(null);
   const [showRoster, setShowRoster] = useState(false);
+  const [rosterSearch, setRosterSearch] = useState("");
+  const [showReactions, setShowReactions] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+  const [mirrorLocal, setMirrorLocal] = useState(true);
+  const [stageCaptionsOn, setStageCaptionsOn] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [confirmEnd, setConfirmEnd] = useState(false);
   const [ending, setEnding] = useState(false);
   const [endError, setEndError] = useState("");
 
-  // Responsive BUBBLE budget: 12 on desktop, 8 (2 rows of 4) on phones. The big spotlight is
-  // always exactly one participant, so it never competes with this budget.
+  // Pre-join preferences
+  const [preJoinCamera, setPreJoinCamera] = useState(true);
+  const [preJoinMic, setPreJoinMic] = useState(false);
+
+  // Live call duration clock
+  const [elapsedMs, setElapsedMs] = useState(0);
+
+  const stageContainerRef = useRef(null);
+
+  // Responsive tile budgets
   useEffect(() => {
     if (typeof window === "undefined" || !window.matchMedia) return undefined;
     const query = window.matchMedia("(min-width: 1024px)");
-    const apply = () =>
+    const apply = () => {
       setBubblePageSize(
         query.matches ? MEETING_BUBBLE_PAGE_SIZE.desktop : MEETING_BUBBLE_PAGE_SIZE.mobile
       );
+      setGridPageSize(query.matches ? MEETING_PAGE_SIZE.desktop : MEETING_PAGE_SIZE.mobile);
+    };
     apply();
     query.addEventListener?.("change", apply);
     return () => query.removeEventListener?.("change", apply);
+  }, []);
+
+  // Live call duration timer
+  useEffect(() => {
+    if (!meeting.connected || !meeting.connectedAt) return undefined;
+    const startMs = meetingInfo?.startedAt
+      ? Math.min(new Date(meetingInfo.startedAt).getTime() || meeting.connectedAt, meeting.connectedAt)
+      : meeting.connectedAt;
+    const tick = () => setElapsedMs(Math.max(0, Date.now() - startMs));
+    tick();
+    const id = setInterval(tick, 1000);
+    return () => clearInterval(id);
+  }, [meeting.connected, meeting.connectedAt, meetingInfo?.startedAt]);
+
+  // Track browser fullscreen state
+  useEffect(() => {
+    if (typeof document === "undefined") return undefined;
+    const onFs = () => setIsFullscreen(document.fullscreenElement === stageContainerRef.current);
+    document.addEventListener("fullscreenchange", onFs);
+    return () => document.removeEventListener("fullscreenchange", onFs);
+  }, []);
+
+  const toggleFullscreen = useCallback(async () => {
+    const el = stageContainerRef.current;
+    if (!el || typeof document === "undefined") return;
+    try {
+      if (document.fullscreenElement === el) {
+        await document.exitFullscreen();
+      } else if (el.requestFullscreen) {
+        await el.requestFullscreen();
+      }
+    } catch {
+      // fullscreen unsupported or rejected
+    }
   }, []);
 
   // SFU metadata is display data; the group roster is the fallback for a thin tile.
@@ -298,6 +561,14 @@ const MeetingPanel = ({
     () => new Map((members || []).map((member) => [String(member.userId), member])),
     [members]
   );
+  const currentMember = memberById.get(String(currentUserId));
+
+  const handMap = useMemo(
+    () => new Map((hands || []).map((h) => [String(h.userId), h])),
+    [hands]
+  );
+  const myHandRaised = handMap.has(String(currentUserId));
+
   const participants = useMemo(
     () =>
       (meeting.participants || []).map((participant) => {
@@ -311,7 +582,16 @@ const MeetingPanel = ({
     [meeting.participants, memberById]
   );
 
-  // THE STAGE: one spotlight + a paginated strip of every OTHER participant (nobody twice).
+  // Latest reaction per participant (for tile badge)
+  const latestReactionBySender = useMemo(() => {
+    const map = new Map();
+    for (const r of meeting.reactions || []) {
+      if (r?.senderId) map.set(String(r.senderId), r);
+    }
+    return map;
+  }, [meeting.reactions]);
+
+  // THE STAGE (Spotlight mode) & GALLERY (Grid mode)
   const stage = useMemo(
     () =>
       buildSpotlightLayout({
@@ -336,22 +616,78 @@ const MeetingPanel = ({
     ]
   );
 
-  // `buildSpotlightLayout` clamps the page internally; the handlers clamp the state too, so no
-  // effect has to re-synchronise it (and no render cascade happens).
+  const gridWindow = useMemo(
+    () =>
+      buildMeetingWindow({
+        participants,
+        activeSpeakerIds: meeting.activeSpeakerIds,
+        floorSpeakerId,
+        currentUserId,
+        pageSize: gridPageSize,
+        page: gridPage,
+        focusIdentity: spotlightId,
+      }),
+    [
+      participants,
+      meeting.activeSpeakerIds,
+      floorSpeakerId,
+      currentUserId,
+      gridPageSize,
+      gridPage,
+      spotlightId,
+    ]
+  );
+
   const goToBubblePage = useCallback((offset) => {
     setBubblePage((current) => Math.max(0, current + offset));
   }, []);
 
-  const roster = useMemo(
-    () =>
-      rankMeetingParticipants({
-        participants,
-        floorSpeakerId,
-        currentUserId,
-        focusIdentity: spotlightId,
-      }),
-    [participants, floorSpeakerId, currentUserId, spotlightId]
-  );
+  const goToGridPage = useCallback((offset) => {
+    setGridPage((current) => Math.max(0, current + offset));
+  }, []);
+
+  // Roster: raised hands sorted first (by queue seq), then standard participant ranking, filtered by search.
+  const roster = useMemo(() => {
+    const ranked = rankMeetingParticipants({
+      participants,
+      activeSpeakerIds: meeting.activeSpeakerIds,
+      floorSpeakerId,
+      currentUserId,
+      focusIdentity: spotlightId,
+    });
+    const withHandsFirst = [...ranked].sort((a, b) => {
+      const ha = handMap.get(String(a.identity));
+      const hb = handMap.get(String(b.identity));
+      if (ha && !hb) return -1;
+      if (!ha && hb) return 1;
+      if (ha && hb) return (ha.seq ?? 0) - (hb.seq ?? 0);
+      return 0;
+    });
+    const q = rosterSearch.trim().toLowerCase();
+    if (!q) return withHandsFirst;
+    return withHandsFirst.filter((p) => (p.name || "").toLowerCase().includes(q));
+  }, [
+    participants,
+    meeting.activeSpeakerIds,
+    floorSpeakerId,
+    currentUserId,
+    spotlightId,
+    handMap,
+    rosterSearch,
+  ]);
+
+  // Optional stage caption (used when CC is toggled on or in fullscreen)
+  const activeStageCaption = useMemo(() => {
+    if (!stageCaptionsOn && !isFullscreen) return null;
+    if (!officialMode) return null;
+    const feed = buildCaptionFeed({ turns, readerLanguage, limit: 10 });
+    const latest = feed[feed.length - 1];
+    if (!latest) return null;
+    const who = memberById.get(latest.speakerId);
+    const speaker =
+      latest.speakerId === String(currentUserId ?? "") ? "You" : who?.displayName || "Speaker";
+    return { speaker, text: latest.text };
+  }, [stageCaptionsOn, isFullscreen, officialMode, turns, readerLanguage, memberById, currentUserId]);
 
   // Moderator: close the call for EVERYONE (the server deletes the SFU room).
   const endMeetingForAll = useCallback(async () => {
@@ -372,12 +708,7 @@ const MeetingPanel = ({
     }
   }, [confirmEnd, groupId, leave]);
 
-  // NO CAPTION OVERLAY ON THE STAGE. Live captions live in the right rail's Caption Board
-  // (desktop) / below the stage (mobile), so the video is never obstructed.
-
   // ---- unified mic internals ----------------------------------------------------------
-  // Refs mirror the async-visible state so a Socket.IO event arriving mid-toggle can never be
-  // read stale (props update the refs on every change).
   const speakingRef = useRef(speaking);
   const startingRef = useRef(false);
   const ownsMicRef = useRef(false);
@@ -387,7 +718,6 @@ const MeetingPanel = ({
   useEffect(() => {
     speakingRef.current = speaking;
     if (speaking) {
-      // A transcript is running: the start sequence completed, cancel its watchdog.
       startingRef.current = false;
       if (startTimerRef.current) {
         clearTimeout(startTimerRef.current);
@@ -407,7 +737,6 @@ const MeetingPanel = ({
     };
   }, []);
 
-  // Close the mic and drop the "starting" marker — the single rollback primitive.
   const closeMicNow = useCallback(async () => {
     startingRef.current = false;
     if (startTimerRef.current) {
@@ -417,11 +746,9 @@ const MeetingPanel = ({
     await meeting.requestMic(false);
   }, [meeting]);
 
-  // THE ONE UNIFIED MIC: LiveKit audio publishing and live transcription start/stop TOGETHER.
   const toggleUnifiedMic = useCallback(async () => {
     if (!meeting.connected) return;
 
-    // STOP. In Live Show mode the transcript is finalized first; the mic ALWAYS closes.
     if (meeting.micEnabled) {
       try {
         if (officialMode) await Promise.resolve(onStop?.());
@@ -431,28 +758,23 @@ const MeetingPanel = ({
       return;
     }
 
-    // START: publish the microphone.
     startingRef.current = true;
     const published = await meeting.requestMic(true);
     if (!mountedRef.current) {
-      if (published) await meeting.requestMic(false); // panel closed mid-flight
+      if (published) await meeting.requestMic(false);
       return;
     }
     if (!published) {
-      startingRef.current = false; // refused (device/permission) — reported by the hook
+      startingRef.current = false;
       return;
     }
     ownsMicRef.current = true;
 
-    // PRE-SHOW LOBBY: audio only. No recognizer, no turn, no translation cost.
     if (!officialMode) {
       startingRef.current = false;
       return;
     }
 
-    // Watchdog: SpeechRecognition can fail to start SILENTLY (unsupported browser, busy audio
-    // device, denied permission). If no transcript is running shortly after the audio went
-    // live, close the mic so the two halves can never diverge.
     if (startTimerRef.current) clearTimeout(startTimerRef.current);
     startTimerRef.current = setTimeout(() => {
       startTimerRef.current = null;
@@ -464,19 +786,88 @@ const MeetingPanel = ({
     try {
       await Promise.resolve(onStart?.());
     } catch {
-      await closeMicNow(); // transcription threw: never leave audio live without captions
+      await closeMicNow();
       return;
     }
     if (!mountedRef.current) return;
   }, [closeMicNow, meeting, officialMode, onStart, onStop]);
 
-  // Tell the group footer that the meeting owns the mic, so it retires its duplicate button.
+  // Handle Join click from the Green Room (respects preJoinCamera + preJoinMic)
+  const handleJoin = useCallback(async () => {
+    const room = await meeting.join({ camera: preJoinCamera });
+    if (!room || !mountedRef.current) return;
+    if (preJoinMic) {
+      // Wait a microtask so `connected` settles before opening unified mic.
+      setTimeout(() => {
+        if (!mountedRef.current) return;
+        void (async () => {
+          startingRef.current = true;
+          const published = await room.localParticipant
+            ?.setMicrophoneEnabled(true)
+            .then(() => true)
+            .catch(() => false);
+          if (!published) {
+            startingRef.current = false;
+            return;
+          }
+          ownsMicRef.current = true;
+          if (officialMode) {
+            try {
+              await Promise.resolve(onStart?.());
+            } catch {
+              await room.localParticipant?.setMicrophoneEnabled(false).catch(() => {});
+            }
+          } else {
+            startingRef.current = false;
+          }
+        })();
+      }, 150);
+    }
+  }, [meeting, preJoinCamera, preJoinMic, officialMode, onStart]);
+
+  // Toggle Hand Raise in-meeting
+  const toggleHandRaise = useCallback(() => {
+    if (myHandRaised) {
+      void onLowerHand?.();
+    } else {
+      void onRaiseHand?.();
+    }
+  }, [myHandRaised, onLowerHand, onRaiseHand]);
+
+  // Keyboard shortcuts while connected (M=mic, V=camera, S=screen share, H=hand)
+  useEffect(() => {
+    if (!meeting.connected || typeof window === "undefined") return undefined;
+    const onKeyDown = (event) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const tag = event.target?.tagName?.toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select" || event.target?.isContentEditable) {
+        return;
+      }
+      const key = event.key?.toLowerCase();
+      if (key === "m") {
+        event.preventDefault();
+        void toggleUnifiedMic();
+      } else if (key === "v") {
+        event.preventDefault();
+        void meeting.toggleCamera();
+      } else if (key === "s") {
+        event.preventDefault();
+        void meeting.toggleScreenShare();
+      } else if (key === "h" && (onRaiseHand || onLowerHand)) {
+        event.preventDefault();
+        toggleHandRaise();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [meeting, toggleUnifiedMic, toggleHandRaise, onRaiseHand, onLowerHand]);
+
+  // Tell the group footer that the meeting owns the mic.
   useEffect(() => {
     onMeetingConnectedChange?.(meeting.connected);
   }, [onMeetingConnectedChange, meeting.connected]);
 
-  // LEAVING THE CALL stops transcription so the floor turn is finalized cleanly, and the panel
-  // stops claiming the mic.
+  // Leaving the call stops transcription cleanly.
   const prevConnectedRef = useRef(false);
   useEffect(() => {
     const wasConnected = prevConnectedRef.current;
@@ -487,10 +878,7 @@ const MeetingPanel = ({
     }
   }, [meeting.connected, speaking, onStop]);
 
-  // CONTINUOUS RECONCILIATION — the invariant is ONE mic = ONE switch in LIVE SHOW mode.
-  // Whatever happens underneath (the device track ending, an abandoned start), this closes the
-  // gap instead of leaving audio live without captions or the reverse. A pre-show lobby has no
-  // captions, so the reconciliation does not apply there.
+  // Continuous reconciliation for unified mic in Live Show mode.
   const liveConnected = meeting.connected;
   const liveMicEnabled = meeting.micEnabled;
   const requestMicState = meeting.requestMic;
@@ -518,22 +906,32 @@ const MeetingPanel = ({
     }
   }, [officialMode, liveConnected, liveMicEnabled, speaking, requestMicState, onStop]);
 
-  // HOST "MUTE ALL GUESTS": close the local microphone (and its turn) immediately. The server
-  // already revoked guest publish permissions at the SFU; this keeps the UI truthful, and the
-  // hosts/admins keep their own microphone.
+  // HOST "MUTE ALL GUESTS"
   const liveMuteAllAt = muteAllAt;
   useEffect(() => {
     if (!liveMuteAllAt) return;
     if (isAdmin) return;
     if (speaking) void Promise.resolve(onStop?.());
     void meeting.forceMute();
-    // `meeting` is a new object each render; the stamp and the two callbacks are the real inputs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [liveMuteAllAt, isAdmin]);
 
+  // HOST "ALLOW GUEST MICS": refresh notice cleanly when host restores mics.
+  useEffect(() => {
+    if (!allowMicsAt) return;
+    meeting.dismissNotice();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [allowMicsAt]);
+
+  const preJoinPeople = Array.isArray(meetingInfo?.participants) ? meetingInfo.participants : [];
+  const liveInLobby = meetingInfo?.status === "live";
+
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-white">
-      <header className="flex items-center gap-2 border-b border-slate-200 px-2 py-2">
+    <div
+      ref={stageContainerRef}
+      className="relative flex min-h-0 flex-1 flex-col bg-white"
+    >
+      <header className="flex shrink-0 items-center gap-2 border-b border-slate-200 px-2 py-2">
         <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-50 text-amber-600">
           <Video className="h-4 w-4" aria-hidden="true" />
         </span>
@@ -544,6 +942,12 @@ const MeetingPanel = ({
               <span className="flex shrink-0 items-center gap-1 rounded-full bg-rose-50 px-1.5 py-0.5 text-[9px] font-bold uppercase text-rose-600">
                 <Radio className="h-2.5 w-2.5 animate-pulse" aria-hidden="true" />
                 Live
+              </span>
+            )}
+            {meeting.connected && (
+              <span className="hidden shrink-0 items-center gap-1 rounded-full bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-slate-600 sm:inline-flex">
+                <Clock className="h-2.5 w-2.5" aria-hidden="true" />
+                {formatMeetingDuration(elapsedMs)}
               </span>
             )}
           </p>
@@ -565,6 +969,68 @@ const MeetingPanel = ({
             </span>
           </p>
         </div>
+
+        {meeting.connected && (
+          <>
+            <button
+              type="button"
+              onClick={() =>
+                setLayoutMode((mode) =>
+                  mode === MEETING_LAYOUT_MODES.SPOTLIGHT
+                    ? MEETING_LAYOUT_MODES.GRID
+                    : MEETING_LAYOUT_MODES.SPOTLIGHT
+                )
+              }
+              aria-pressed={layoutMode === MEETING_LAYOUT_MODES.GRID}
+              title={
+                layoutMode === MEETING_LAYOUT_MODES.GRID
+                  ? "Switch to Spotlight view"
+                  : "Switch to Grid view"
+              }
+              aria-label={
+                layoutMode === MEETING_LAYOUT_MODES.GRID
+                  ? "Switch to Spotlight view"
+                  : "Switch to Grid view"
+              }
+              className={`flex h-9 w-9 items-center justify-center rounded-lg transition ${
+                layoutMode === MEETING_LAYOUT_MODES.GRID
+                  ? "bg-amber-100 text-amber-700"
+                  : "text-slate-500 hover:bg-slate-100"
+              }`}
+            >
+              <LayoutGrid className="h-4 w-4" aria-hidden="true" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setStageCaptionsOn((v) => !v)}
+              aria-pressed={stageCaptionsOn}
+              title={stageCaptionsOn ? "Hide stage captions" : "Show live captions on stage"}
+              aria-label={stageCaptionsOn ? "Hide stage captions" : "Show live captions on stage"}
+              className={`flex h-9 w-9 items-center justify-center rounded-lg transition ${
+                stageCaptionsOn ? "bg-amber-100 text-amber-700" : "text-slate-500 hover:bg-slate-100"
+              }`}
+            >
+              <Captions className="h-4 w-4" aria-hidden="true" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void toggleFullscreen()}
+              aria-pressed={isFullscreen}
+              title={isFullscreen ? "Exit fullscreen" : "Fullscreen stage"}
+              aria-label={isFullscreen ? "Exit fullscreen" : "Fullscreen stage"}
+              className="hidden h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 sm:flex"
+            >
+              {isFullscreen ? (
+                <Minimize2 className="h-4 w-4" aria-hidden="true" />
+              ) : (
+                <Maximize2 className="h-4 w-4" aria-hidden="true" />
+              )}
+            </button>
+          </>
+        )}
+
         {isAdmin && (
           <button
             type="button"
@@ -583,17 +1049,25 @@ const MeetingPanel = ({
             )}
           </button>
         )}
+
         <button
           type="button"
           onClick={() => setShowRoster((value) => !value)}
           aria-pressed={showRoster}
           aria-label="Show participants"
-          className={`flex h-9 w-9 items-center justify-center rounded-lg ${
+          title="Participants & hand queue"
+          className={`relative flex h-9 w-9 items-center justify-center rounded-lg ${
             showRoster ? "bg-amber-100 text-amber-700" : "text-slate-500 hover:bg-slate-100"
           }`}
         >
           <Users className="h-4 w-4" />
+          {hands.length > 0 && (
+            <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 text-[9px] font-bold text-white">
+              {hands.length}
+            </span>
+          )}
         </button>
+
         <button
           type="button"
           onClick={onClose}
@@ -604,28 +1078,91 @@ const MeetingPanel = ({
         </button>
       </header>
 
-      {/* Remote AUDIO host: every subscribed audio track plays here, so a participant
-          outside the visible page window is still heard. */}
+      {/* Remote AUDIO host */}
       <div ref={meeting.setAudioHost} className="hidden" aria-hidden="true" />
 
       {!meeting.connected ? (
-        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 overflow-y-auto p-5 text-center">
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 overflow-y-auto p-4 text-center">
           {meeting.status === MEETING_STATUS.JOINING ||
           meeting.status === MEETING_STATUS.RECONNECTING ? (
             <>
-              <LoaderCircle className="h-6 w-6 animate-spin text-amber-500" />
-              <p className="text-sm text-slate-600">{meetingStatusLabel(meeting.status)}</p>
+              <LoaderCircle className="h-7 w-7 animate-spin text-amber-500" />
+              <p className="text-sm font-semibold text-slate-700">
+                {meetingStatusLabel(meeting.status)}
+              </p>
+              <button
+                type="button"
+                onClick={() => void leave()}
+                className="mt-1 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
             </>
           ) : (
             <>
-              <span className="flex h-14 w-14 items-center justify-center rounded-2xl bg-amber-50 text-amber-600">
-                <Video className="h-6 w-6" aria-hidden="true" />
-              </span>
-              <h3 className="text-sm font-bold text-slate-900">Join the virtual show</h3>
-              <p className="max-w-xs text-xs leading-5 text-slate-500">
-                Everyone can watch and listen. Your microphone starts muted and is yours to
-                unmute{officialMode ? " - your voice is translated automatically." : "."}
-              </p>
+              {/* Green Room Pre-Join Preview */}
+              <PreJoinPreview
+                enabled={preJoinCamera}
+                mirror={mirrorLocal}
+                displayName={currentMember?.displayName || "You"}
+                photoURL={currentMember?.photoURL}
+              />
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPreJoinCamera((v) => !v)}
+                  aria-pressed={preJoinCamera}
+                  className={`flex h-9 items-center gap-1.5 rounded-xl px-3 text-xs font-semibold transition ${
+                    preJoinCamera
+                      ? "bg-slate-900 text-white"
+                      : "border border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                  }`}
+                >
+                  {preJoinCamera ? (
+                    <Video className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : (
+                    <VideoOff className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  {preJoinCamera ? "Camera on" : "Camera off"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreJoinMic((v) => !v)}
+                  aria-pressed={preJoinMic}
+                  className={`flex h-9 items-center gap-1.5 rounded-xl px-3 text-xs font-semibold transition ${
+                    preJoinMic
+                      ? "bg-emerald-600 text-white"
+                      : "border border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                  }`}
+                >
+                  {preJoinMic ? (
+                    <Mic className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : (
+                    <MicOff className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  {preJoinMic ? "Unmuted on join" : "Muted on join"}
+                </button>
+              </div>
+
+              {liveInLobby && (
+                <div className="flex items-center gap-1.5 rounded-full bg-emerald-50 px-3 py-1 text-[11px] font-semibold text-emerald-700">
+                  <Radio className="h-3 w-3 animate-pulse text-rose-500" aria-hidden="true" />
+                  Show in progress
+                  {preJoinPeople.length > 0 && ` · ${preJoinPeople.length} active`}
+                </div>
+              )}
+
+              <div className="space-y-1">
+                <h3 className="text-sm font-bold text-slate-900">Join the virtual show</h3>
+                <p className="max-w-xs text-xs leading-5 text-slate-500">
+                  Everyone can watch, react, and present.{" "}
+                  {officialMode
+                    ? "Your voice is transcribed and translated automatically."
+                    : "Pre-show lobby mode (audio/video only)."}
+                </p>
+              </div>
+
               <p
                 className={`flex max-w-xs items-start gap-1 rounded-xl px-2.5 py-1.5 text-[11px] leading-4 ${
                   officialMode
@@ -640,18 +1177,21 @@ const MeetingPanel = ({
                 )}
                 {officialModeNotice({ officialMode })}
               </p>
+
               {meeting.error && (
                 <p className="text-xs text-rose-600" role="alert">
                   {meeting.error}
                 </p>
               )}
+
               <button
                 type="button"
-                onClick={() => void meeting.join()}
+                onClick={() => void handleJoin()}
                 disabled={meeting.status === MEETING_STATUS.JOINING || meeting.supported === false}
-                className="flex min-h-11 items-center gap-2 rounded-xl bg-amber-500 px-4 text-sm font-semibold text-white hover:bg-amber-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 disabled:cursor-not-allowed disabled:bg-slate-300"
+                className="flex min-h-11 items-center gap-2 rounded-xl bg-amber-500 px-5 text-sm font-semibold text-white shadow-sm hover:bg-amber-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 disabled:cursor-not-allowed disabled:bg-slate-300"
               >
-                <Video className="h-4 w-4" /> Join meeting
+                <Video className="h-4 w-4" />
+                {meeting.error ? "Retry join" : "Join meeting"}
               </button>
               {meeting.supported === false && (
                 <p className="text-[10px] text-slate-400">
@@ -663,8 +1203,6 @@ const MeetingPanel = ({
         </div>
       ) : (
         <>
-          {/* ROOM MODE + LIVE-MIC STATUS. The floor is a moderation spotlight, not a mic lock:
-              anyone may unmute, and the host's "Mute all guests" is the moderator tool. */}
           {micLive && (
             <div className="border-b border-emerald-300 bg-emerald-100/80 px-3 py-1.5">
               <p
@@ -678,7 +1216,16 @@ const MeetingPanel = ({
               </p>
             </div>
           )}
-          {/* Any OTHER hook notice (camera/microphone permission failures, device errors). */}
+
+          {!meeting.micPermissionAllowed && !isAdmin && (
+            <div className="flex items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-3 py-1.5">
+              <p className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-800" role="status">
+                <VolumeX className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                Host muted guest microphones. Raise your hand to request to speak.
+              </p>
+            </div>
+          )}
+
           {meeting.notice && (
             <div className="flex items-start justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3 py-1">
               <p className="text-[11px] text-slate-600" role="alert">
@@ -694,6 +1241,7 @@ const MeetingPanel = ({
               </button>
             </div>
           )}
+
           {!meeting.canPlaybackAudio && (
             <button
               type="button"
@@ -703,140 +1251,245 @@ const MeetingPanel = ({
               Tap to enable meeting audio
             </button>
           )}
+
           {endError && (
             <p className="px-3 py-1 text-[11px] text-rose-600" role="alert">
               {endError}
             </p>
           )}
 
-          {/* NO CAPTIONS OVER THE VIDEO. The right rail's Caption Board is the single place live
-              translations are read, so the stage stays clean and unobstructed. */}
-
-          {/* BIG SPOTLIGHT + PARTICIPANT BUBBLES (Google-Meet style). */}
-          <div className="flex min-h-0 flex-1 flex-col gap-2 p-2">
-            <SpotlightStage
-              participant={stage.spotlight}
-              attach={meeting.attachCamera}
-              revision={meeting.revision}
-              speaking={
-                stage.spotlight
-                  ? isSpeakingParticipant({
-                      identity: stage.spotlight.identity,
+          {/* MAIN STAGE: Spotlight OR Grid Gallery */}
+          {layoutMode === MEETING_LAYOUT_MODES.GRID ? (
+            <div className="relative flex min-h-0 flex-1 flex-col gap-2 p-2">
+              <div className="grid min-h-0 flex-1 grid-cols-2 gap-2 overflow-y-auto md:grid-cols-3">
+                {gridWindow.tiles.map((participant) => (
+                  <MediaTile
+                    key={participant.identity}
+                    participant={participant}
+                    attachCamera={meeting.attachCamera}
+                    mirrorLocal={mirrorLocal}
+                    tall
+                    speaking={isSpeakingParticipant({
+                      identity: participant.identity,
                       activeSpeakerIds: meeting.activeSpeakerIds,
                       floorSpeakerId,
-                    })
-                  : false
-              }
-              isFloorHolder={String(stage.spotlightId ?? "") === String(floorSpeakerId ?? "")}
-              isPinned={
-                Boolean(spotlightId) && String(spotlightId) === String(stage.spotlightId ?? "")
-              }
-              onTogglePin={setSpotlightId}
-            />
+                    })}
+                    isFloorHolder={String(participant.identity) === String(floorSpeakerId ?? "")}
+                    isSpotlighted={
+                      Boolean(spotlightId) && String(spotlightId) === String(participant.identity)
+                    }
+                    handRaised={handMap.has(String(participant.identity))}
+                    latestReaction={latestReactionBySender.get(String(participant.identity)) || null}
+                    onSpotlight={(id) => {
+                      setSpotlightId(id);
+                      if (id) setLayoutMode(MEETING_LAYOUT_MODES.SPOTLIGHT);
+                    }}
+                  />
+                ))}
+              </div>
 
-            {stage.bubbles.length > 0 && (
-              <div className="shrink-0">
-                {/* Everyone EXCEPT the spotlight, as compact, paginated bubbles. */}
-                <div className="grid grid-cols-4 gap-2 lg:grid-cols-6">
-                  {stage.bubbles.map((participant) => (
-                    <MediaTile
-                      key={participant.identity}
-                      participant={participant}
-                      attach={meeting.attachCamera}
-                      revision={meeting.revision}
-                      speaking={isSpeakingParticipant({
-                        identity: participant.identity,
-                        activeSpeakerIds: meeting.activeSpeakerIds,
-                        floorSpeakerId,
-                      })}
-                      isFloorHolder={String(participant.identity) === String(floorSpeakerId ?? "")}
-                      isSpotlighted={
-                        Boolean(spotlightId) && String(spotlightId) === String(participant.identity)
-                      }
-                      onSpotlight={setSpotlightId}
-                    />
+              {/* Floating reactions overlay in grid mode too */}
+              {meeting.reactions.length > 0 && (
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-x-4 bottom-12 flex items-end justify-end gap-2 overflow-hidden"
+                >
+                  {meeting.reactions.map((item) => (
+                    <div key={item.id} className="animate-meeting-reaction flex flex-col items-center gap-0.5">
+                      <span className="text-3xl drop-shadow">{item.emoji}</span>
+                      <span className="rounded-full bg-black/65 px-1.5 py-0.5 text-[10px] text-white">
+                        {item.senderName}
+                      </span>
+                    </div>
                   ))}
                 </div>
+              )}
 
-                {(stage.pageCount > 1 || stage.hiddenCount > 0) && (
-                  <div className="mt-1.5 flex items-center justify-center gap-2 text-[11px] text-slate-500">
-                    {stage.pageCount > 1 && (
-                      <button
-                        type="button"
-                        onClick={() => goToBubblePage(-1)}
-                        disabled={!stage.hasPrev}
-                        aria-label="Previous participants"
-                        className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 disabled:opacity-40"
-                      >
-                        <ChevronLeft className="h-4 w-4" />
-                      </button>
-                    )}
-                    {stage.pageCount > 1 && (
-                      <span className="tabular-nums">
-                        {stage.page + 1} / {stage.pageCount}
-                      </span>
-                    )}
-                    {stage.pageCount > 1 && (
-                      <button
-                        type="button"
-                        onClick={() => goToBubblePage(1)}
-                        disabled={!stage.hasNext}
-                        aria-label="More participants"
-                        className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 disabled:opacity-40"
-                      >
-                        <ChevronRight className="h-4 w-4" />
-                      </button>
-                    )}
-                    {stage.pageCount > 1 && (
-                      <button
-                        type="button"
-                        onClick={() => setShowRoster(true)}
-                        className="flex items-center gap-1 rounded-full border border-slate-200 px-2 py-0.5 font-semibold text-slate-600 hover:bg-slate-100"
-                      >
-                        <Users className="h-3.5 w-3.5" /> All
-                      </button>
-                    )}
-                    {stage.pageCount === 1 && stage.hiddenCount > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => setShowRoster(true)}
-                        className="rounded-full border border-slate-200 px-2 py-0.5 font-semibold text-slate-600 hover:bg-slate-100"
-                      >
-                        +{stage.hiddenCount} more
-                      </button>
-                    )}
+              {gridWindow.pageCount > 1 && (
+                <div className="flex shrink-0 items-center justify-center gap-2 text-[11px] text-slate-500">
+                  <button
+                    type="button"
+                    onClick={() => goToGridPage(-1)}
+                    disabled={!gridWindow.hasPrev}
+                    aria-label="Previous grid page"
+                    className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 disabled:opacity-40"
+                  >
+                    <ChevronLeft className="h-4 w-4" />
+                  </button>
+                  <span className="tabular-nums">
+                    {gridWindow.page + 1} / {gridWindow.pageCount}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => goToGridPage(1)}
+                    disabled={!gridWindow.hasNext}
+                    aria-label="Next grid page"
+                    className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 disabled:opacity-40"
+                  >
+                    <ChevronRight className="h-4 w-4" />
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="flex min-h-0 flex-1 flex-col gap-2 p-2">
+              <SpotlightStage
+                participant={stage.spotlight}
+                attachCamera={meeting.attachCamera}
+                attachScreenShare={meeting.attachScreenShare}
+                mirrorLocal={mirrorLocal}
+                speaking={
+                  stage.spotlight
+                    ? isSpeakingParticipant({
+                        identity: stage.spotlight.identity,
+                        activeSpeakerIds: meeting.activeSpeakerIds,
+                        floorSpeakerId,
+                      })
+                    : false
+                }
+                isFloorHolder={String(stage.spotlightId ?? "") === String(floorSpeakerId ?? "")}
+                isPinned={
+                  Boolean(spotlightId) && String(spotlightId) === String(stage.spotlightId ?? "")
+                }
+                handRaised={
+                  stage.spotlight ? handMap.has(String(stage.spotlight.identity)) : false
+                }
+                reactions={meeting.reactions}
+                stageCaption={activeStageCaption}
+                onTogglePin={setSpotlightId}
+              />
+
+              {stage.bubbles.length > 0 && (
+                <div className="shrink-0">
+                  <div className="grid grid-cols-4 gap-2 lg:grid-cols-6">
+                    {stage.bubbles.map((participant) => (
+                      <MediaTile
+                        key={participant.identity}
+                        participant={participant}
+                        attachCamera={meeting.attachCamera}
+                        mirrorLocal={mirrorLocal}
+                        speaking={isSpeakingParticipant({
+                          identity: participant.identity,
+                          activeSpeakerIds: meeting.activeSpeakerIds,
+                          floorSpeakerId,
+                        })}
+                        isFloorHolder={String(participant.identity) === String(floorSpeakerId ?? "")}
+                        isSpotlighted={
+                          Boolean(spotlightId) && String(spotlightId) === String(participant.identity)
+                        }
+                        handRaised={handMap.has(String(participant.identity))}
+                        latestReaction={latestReactionBySender.get(String(participant.identity)) || null}
+                        onSpotlight={setSpotlightId}
+                      />
+                    ))}
                   </div>
+
+                  {(stage.pageCount > 1 || stage.hiddenCount > 0) && (
+                    <div className="mt-1.5 flex items-center justify-center gap-2 text-[11px] text-slate-500">
+                      {stage.pageCount > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => goToBubblePage(-1)}
+                          disabled={!stage.hasPrev}
+                          aria-label="Previous participants"
+                          className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 disabled:opacity-40"
+                        >
+                          <ChevronLeft className="h-4 w-4" />
+                        </button>
+                      )}
+                      {stage.pageCount > 1 && (
+                        <span className="tabular-nums">
+                          {stage.page + 1} / {stage.pageCount}
+                        </span>
+                      )}
+                      {stage.pageCount > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => goToBubblePage(1)}
+                          disabled={!stage.hasNext}
+                          aria-label="More participants"
+                          className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 disabled:opacity-40"
+                        >
+                          <ChevronRight className="h-4 w-4" />
+                        </button>
+                      )}
+                      {stage.pageCount > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => setShowRoster(true)}
+                          className="flex items-center gap-1 rounded-full border border-slate-200 px-2 py-0.5 font-semibold text-slate-600 hover:bg-slate-100"
+                        >
+                          <Users className="h-3.5 w-3.5" /> All
+                        </button>
+                      )}
+                      {stage.pageCount === 1 && stage.hiddenCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setShowRoster(true)}
+                          className="rounded-full border border-slate-200 px-2 py-0.5 font-semibold text-slate-600 hover:bg-slate-100"
+                        >
+                          +{stage.hiddenCount} more
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Participants Roster + Hand Queue Drawer */}
+          {showRoster && (
+            <div className="max-h-52 shrink-0 overflow-y-auto border-t border-slate-200 bg-slate-50/70 px-2 py-2">
+              <div className="mb-1.5 flex items-center gap-2 px-1">
+                <div className="relative flex-1">
+                  <Search className="absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                  <input
+                    value={rosterSearch}
+                    onChange={(e) => setRosterSearch(e.target.value)}
+                    placeholder="Find participant…"
+                    aria-label="Filter participants"
+                    className="h-7 w-full rounded-lg border border-slate-200 bg-white pl-7 pr-2 text-xs text-slate-700 outline-none focus:border-amber-400"
+                  />
+                </div>
+                {isAdmin && hands.length > 0 && onClearHands && (
+                  <button
+                    type="button"
+                    onClick={() => void onClearHands()}
+                    className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-[10px] font-semibold text-slate-600 hover:bg-slate-100"
+                  >
+                    Clear hands ({hands.length})
+                  </button>
                 )}
               </div>
-            )}
-          </div>
-          {/* Joined-participant roster (full list, independent of the tile window). */}
-          {showRoster && (
-            <div className="max-h-40 shrink-0 overflow-y-auto border-t border-slate-200 px-2 py-1">
               <ul className="space-y-0.5">
                 {roster.map((participant) => {
-                  const speaking = isSpeakingParticipant({
+                  const isSpk = isSpeakingParticipant({
                     identity: participant.identity,
                     activeSpeakerIds: meeting.activeSpeakerIds,
                     floorSpeakerId,
                   });
                   const isSpotlighted =
                     String(participant.identity) === String(stage.spotlightId ?? "");
+                  const hand = handMap.get(String(participant.identity));
                   return (
-                    <li key={participant.identity}>
+                    <li
+                      key={participant.identity}
+                      className={`flex items-center gap-1.5 rounded-lg px-2 py-1 ${
+                        isSpotlighted ? "bg-indigo-50" : "hover:bg-white"
+                      }`}
+                    >
                       <button
                         type="button"
                         onClick={() =>
                           setSpotlightId(isSpotlighted ? null : participant.identity)
                         }
-                        className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-slate-50 ${
-                          isSpotlighted ? "bg-indigo-50" : ""
-                        }`}
+                        className="flex min-w-0 flex-1 items-center gap-2 text-left"
                       >
                         <span
                           aria-hidden="true"
                           className={`h-2 w-2 shrink-0 rounded-full ${
-                            speaking ? "animate-pulse bg-emerald-500" : "bg-slate-300"
+                            isSpk ? "animate-pulse bg-emerald-500" : "bg-slate-300"
                           }`}
                         />
                         <PersonAvatar
@@ -848,17 +1501,44 @@ const MeetingPanel = ({
                           {participant.name}
                           {participant.isLocal ? " (you)" : ""}
                         </span>
-                        {String(participant.identity) === String(floorSpeakerId ?? "") && (
-                          <span className="rounded bg-amber-100 px-1 text-[9px] font-bold uppercase text-amber-700">
-                            floor
-                          </span>
-                        )}
-                        {participant.micEnabled ? (
-                          <Mic className="h-3 w-3 shrink-0 text-emerald-600" aria-label="Microphone on" />
-                        ) : (
-                          <MicOff className="h-3 w-3 shrink-0 text-slate-400" aria-label="Muted" />
-                        )}
                       </button>
+
+                      {hand && (
+                        <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-100 px-1.5 py-0.5 text-[9px] font-bold text-amber-800">
+                          <Hand className="h-2.5 w-2.5" aria-hidden="true" />
+                          #{hand.seq ?? ""}
+                        </span>
+                      )}
+                      {String(participant.identity) === String(floorSpeakerId ?? "") && (
+                        <span className="rounded bg-amber-100 px-1 text-[9px] font-bold uppercase text-amber-700">
+                          floor
+                        </span>
+                      )}
+                      {isAdmin && hand && onGrantFloor && !floorSpeakerId && (
+                        <button
+                          type="button"
+                          onClick={() => void onGrantFloor(participant.identity)}
+                          className="rounded bg-amber-500 px-1.5 py-0.5 text-[9px] font-bold text-white hover:bg-amber-600"
+                        >
+                          Spotlight
+                        </button>
+                      )}
+                      {isAdmin && hand && onRemoveHand && (
+                        <button
+                          type="button"
+                          onClick={() => void onRemoveHand(participant.identity)}
+                          aria-label={`Lower ${participant.name}'s hand`}
+                          title="Lower hand"
+                          className="rounded p-0.5 text-slate-400 hover:bg-slate-200 hover:text-slate-700"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      )}
+                      {participant.micEnabled ? (
+                        <Mic className="h-3 w-3 shrink-0 text-emerald-600" aria-label="Microphone on" />
+                      ) : (
+                        <MicOff className="h-3 w-3 shrink-0 text-slate-400" aria-label="Muted" />
+                      )}
                     </li>
                   );
                 })}
@@ -866,20 +1546,116 @@ const MeetingPanel = ({
             </div>
           )}
 
-          {/* Call controls — the listed show controls on the left, LEAVE separated on the right,
-              and the safe-area inset so nothing sits under the home indicator. */}
-          <div className="flex shrink-0 flex-wrap items-center gap-2 border-t border-slate-200 px-2 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
-            {/* THE UNIFIED MIC: one tap publishes audio; in Live Show mode it also opens the
-                translated turn. No floor hand-off is required. */}
+          {/* Device & Shortcut Settings Popover */}
+          {showSettings && (
+            <div className="shrink-0 border-t border-slate-200 bg-slate-50 px-3 py-2.5 text-xs">
+              <div className="mb-2 flex items-center justify-between">
+                <p className="font-bold text-slate-800">Audio, Video & Shortcuts</p>
+                <button
+                  type="button"
+                  onClick={() => setShowSettings(false)}
+                  aria-label="Close settings"
+                  className="rounded p-1 text-slate-400 hover:bg-slate-200 hover:text-slate-700"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <div className="grid gap-2 sm:grid-cols-2">
+                <label className="flex flex-col gap-1">
+                  <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                    Microphone
+                  </span>
+                  <select
+                    value={meeting.activeAudioDeviceId}
+                    onChange={(e) => void meeting.switchAudioDevice(e.target.value)}
+                    className="h-8 rounded-lg border border-slate-200 bg-white px-2 text-xs text-slate-700"
+                  >
+                    {meeting.devices.audioInputs.length === 0 ? (
+                      <option value="">Default microphone</option>
+                    ) : (
+                      meeting.devices.audioInputs.map((d, i) => (
+                        <option key={d.deviceId || i} value={d.deviceId}>
+                          {d.label || `Microphone ${i + 1}`}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                    Camera
+                  </span>
+                  <select
+                    value={meeting.activeVideoDeviceId}
+                    onChange={(e) => void meeting.switchVideoDevice(e.target.value)}
+                    className="h-8 rounded-lg border border-slate-200 bg-white px-2 text-xs text-slate-700"
+                  >
+                    {meeting.devices.videoInputs.length === 0 ? (
+                      <option value="">Default camera</option>
+                    ) : (
+                      meeting.devices.videoInputs.map((d, i) => (
+                        <option key={d.deviceId || i} value={d.deviceId}>
+                          {d.label || `Camera ${i + 1}`}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </label>
+              </div>
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                <label className="inline-flex cursor-pointer items-center gap-2 text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={mirrorLocal}
+                    onChange={(e) => setMirrorLocal(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-slate-300 accent-amber-500"
+                  />
+                  Mirror my video
+                </label>
+                <span className="text-[10px] text-slate-400">
+                  Shortcuts: <kbd className="rounded border px-1">M</kbd> Mic ·{" "}
+                  <kbd className="rounded border px-1">V</kbd> Video ·{" "}
+                  <kbd className="rounded border px-1">S</kbd> Share ·{" "}
+                  <kbd className="rounded border px-1">H</kbd> Hand
+                </span>
+              </div>
+            </div>
+          )}
+
+          {/* Emoji Reaction Picker Popover */}
+          {showReactions && (
+            <div className="flex shrink-0 items-center justify-center gap-1.5 border-t border-slate-100 bg-slate-50/90 px-3 py-1.5">
+              {REACTION_EMOJIS.map((emoji) => (
+                <button
+                  key={emoji}
+                  type="button"
+                  onClick={() => {
+                    void meeting.sendReaction(emoji);
+                    setShowReactions(false);
+                  }}
+                  aria-label={`React with ${emoji}`}
+                  className="flex h-9 w-9 items-center justify-center rounded-xl bg-white text-lg shadow-sm ring-1 ring-slate-200 transition hover:scale-110 hover:bg-amber-50 active:scale-95"
+                >
+                  {emoji}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Call controls */}
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-t border-slate-200 px-2 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
+            {/* UNIFIED MIC */}
             <button
               type="button"
               onClick={() => void toggleUnifiedMic()}
               aria-label={unifiedMicLabel({ micOn: meeting.micEnabled, officialMode })}
               aria-pressed={micOn}
-              aria-disabled={!micPlan.canToggle}
-              title={unifiedMicLabel({ micOn: meeting.micEnabled, officialMode })}
+              aria-disabled={!micPlan.canToggle || (!meeting.micPermissionAllowed && !isAdmin)}
+              title={`${unifiedMicLabel({ micOn: meeting.micEnabled, officialMode })} (M)`}
               className={`flex h-11 items-center gap-2 rounded-xl px-3 text-xs font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
-                micOn
+                !meeting.micPermissionAllowed && !isAdmin
+                  ? "cursor-not-allowed bg-slate-200 text-slate-500"
+                  : micOn
                   ? "bg-rose-600 text-white hover:bg-rose-700"
                   : "bg-emerald-600 text-white hover:bg-emerald-700"
               }`}
@@ -890,11 +1666,12 @@ const MeetingPanel = ({
               </span>
             </button>
 
+            {/* CAMERA */}
             <button
               type="button"
               onClick={() => void meeting.toggleCamera()}
               aria-label={meeting.cameraEnabled ? "Turn camera off" : "Turn camera on"}
-              title={meeting.cameraEnabled ? "Turn camera off" : "Turn camera on"}
+              title={meeting.cameraEnabled ? "Turn camera off (V)" : "Turn camera on (V)"}
               className={`flex h-11 w-11 items-center justify-center rounded-xl focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
                 meeting.cameraEnabled
                   ? "bg-slate-800 text-white hover:bg-slate-900"
@@ -904,7 +1681,80 @@ const MeetingPanel = ({
               {meeting.cameraEnabled ? <Video className="h-5 w-5" /> : <VideoOff className="h-5 w-5" />}
             </button>
 
-            {/* ADMIN: Live Show (translated) <-> pre-show lobby (open call, zero provider cost). */}
+            {/* SCREEN SHARE */}
+            <button
+              type="button"
+              onClick={() => void meeting.toggleScreenShare()}
+              aria-pressed={meeting.screenShareEnabled}
+              aria-label={meeting.screenShareEnabled ? "Stop sharing screen" : "Share screen"}
+              title={meeting.screenShareEnabled ? "Stop sharing screen (S)" : "Share screen (S)"}
+              className={`flex h-11 w-11 items-center justify-center rounded-xl focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+                meeting.screenShareEnabled
+                  ? "bg-sky-600 text-white hover:bg-sky-700"
+                  : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+              }`}
+            >
+              {meeting.screenShareEnabled ? (
+                <MonitorOff className="h-5 w-5" />
+              ) : (
+                <MonitorUp className="h-5 w-5" />
+              )}
+            </button>
+
+            {/* RAISE / LOWER HAND */}
+            {(onRaiseHand || onLowerHand) && (
+              <button
+                type="button"
+                onClick={toggleHandRaise}
+                aria-pressed={myHandRaised}
+                aria-label={myHandRaised ? "Lower hand" : "Raise hand"}
+                title={myHandRaised ? "Lower hand (H)" : "Raise hand (H)"}
+                className={`flex h-11 w-11 items-center justify-center rounded-xl focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+                  myHandRaised
+                    ? "bg-amber-400 text-amber-950 hover:bg-amber-500"
+                    : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+                }`}
+              >
+                <Hand className="h-5 w-5" />
+              </button>
+            )}
+
+            {/* REACTIONS */}
+            <button
+              type="button"
+              onClick={() => setShowReactions((v) => !v)}
+              aria-pressed={showReactions}
+              aria-label="Send reaction"
+              title="Send reaction"
+              className={`flex h-11 w-11 items-center justify-center rounded-xl focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+                showReactions
+                  ? "bg-amber-100 text-amber-700"
+                  : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+              }`}
+            >
+              <Smile className="h-5 w-5" />
+            </button>
+
+            {/* DEVICE SETTINGS */}
+            <button
+              type="button"
+              onClick={() => {
+                if (!showSettings) void meeting.refreshDevices();
+                setShowSettings((v) => !v);
+              }}
+              aria-pressed={showSettings}
+              aria-label="Device settings"
+              title="Device settings & shortcuts"
+              className={`flex h-11 w-11 items-center justify-center rounded-xl focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+                showSettings
+                  ? "bg-amber-100 text-amber-700"
+                  : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+              }`}
+            >
+              <SlidersHorizontal className="h-4 w-4" />
+            </button>
+
+            {/* ADMIN: Live Show <-> pre-show lobby */}
             {isAdmin && onToggleOfficialMode && (
               <button
                 type="button"
@@ -912,7 +1762,7 @@ const MeetingPanel = ({
                 disabled={officialBusy}
                 aria-pressed={officialMode}
                 title={officialModeLabel({ officialMode })}
-                className={`flex h-11 items-center gap-1.5 rounded-xl px-3 text-xs font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 disabled:opacity-60 ${
+                className={`flex h-11 items-center gap-1.5 rounded-xl px-2.5 text-xs font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 disabled:opacity-60 ${
                   officialMode
                     ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-300 hover:bg-emerald-100"
                     : "bg-slate-100 text-slate-600 hover:bg-slate-200"
@@ -925,33 +1775,51 @@ const MeetingPanel = ({
                 ) : (
                   <ShieldOff className="h-4 w-4" aria-hidden="true" />
                 )}
-                <span className="hidden md:inline">{officialModeLabel({ officialMode })}</span>
-                <span className="md:hidden">{officialMode ? "ON" : "OFF"}</span>
+                <span className="hidden xl:inline">{officialModeLabel({ officialMode })}</span>
+                <span className="xl:hidden">{officialMode ? "ON" : "OFF"}</span>
               </button>
             )}
 
-            {/* ADMIN: one tap mutes every GUEST (the host keeps the microphone). */}
+            {/* ADMIN: Mute all guests + Allow guests */}
             {isAdmin && onMuteAll && (
               <button
                 type="button"
                 onClick={() => void onMuteAll()}
                 disabled={muteAllBusy}
                 title="Mute all guests"
-                className="flex h-11 items-center gap-1.5 rounded-xl bg-slate-100 px-3 text-xs font-semibold text-slate-700 hover:bg-rose-50 hover:text-rose-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-300 disabled:opacity-60"
+                className="flex h-11 items-center gap-1.5 rounded-xl bg-slate-100 px-2.5 text-xs font-semibold text-slate-700 hover:bg-rose-50 hover:text-rose-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-300 disabled:opacity-60"
               >
                 {muteAllBusy ? (
                   <LoaderCircle className="h-4 w-4 animate-spin" aria-hidden="true" />
                 ) : (
                   <VolumeX className="h-4 w-4" aria-hidden="true" />
                 )}
-                <span className="hidden md:inline">Mute all</span>
+                <span className="hidden xl:inline">Mute all</span>
+              </button>
+            )}
+
+            {isAdmin && onAllowGuestMics && (
+              <button
+                type="button"
+                onClick={() => void onAllowGuestMics()}
+                disabled={allowMicsBusy}
+                title="Allow guests to unmute"
+                aria-label="Allow guests to unmute"
+                className="flex h-11 items-center gap-1.5 rounded-xl bg-slate-100 px-2.5 text-xs font-semibold text-slate-700 hover:bg-emerald-50 hover:text-emerald-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300 disabled:opacity-60"
+              >
+                {allowMicsBusy ? (
+                  <LoaderCircle className="h-4 w-4 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Volume2 className="h-4 w-4" aria-hidden="true" />
+                )}
+                <span className="hidden xl:inline">Allow mics</span>
               </button>
             )}
 
             <button
               type="button"
               onClick={() => void leave()}
-              className="ml-auto flex min-h-11 items-center gap-2 rounded-xl bg-rose-600 px-4 text-sm font-semibold text-white hover:bg-rose-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-300"
+              className="ml-auto flex min-h-11 items-center gap-2 rounded-xl bg-rose-600 px-3.5 text-sm font-semibold text-white hover:bg-rose-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-300"
             >
               <PhoneOff className="h-4 w-4" /> Leave
             </button>

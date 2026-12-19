@@ -67,6 +67,9 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
   // meeting panel watches to close the local microphone (a counter, not a timestamp, so two
   // actions in the same millisecond are still distinguishable).
   const [muteAllAt, setMuteAllAt] = useState(0);
+  const [allowMicsAt, setAllowMicsAt] = useState(0);
+  // Live meeting snapshot (idle|live|ended + who is in the room) for meetingEnabled groups.
+  const [meetingInfo, setMeetingInfo] = useState(null);
 
   const groupIdRef = useRef("");
   const sessionRef = useRef("");
@@ -267,6 +270,16 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
           });
         })
         .catch(() => {});
+      // Load meeting snapshot best-effort when this group supports meetings so members see
+      // whether a Virtual Show is currently live before joining.
+      setMeetingInfo(null);
+      if (d?.group?.meetingEnabled) {
+        void apiFetch(`/groups/${id}/meeting`)
+          .then((res) => {
+            if (groupIdRef.current === id && res?.data) setMeetingInfo(res.data);
+          })
+          .catch(() => {});
+      }
       const canAccess = canOpenGroup({ membership: d?.group?.membership, isSystemAdmin: adminUser });
       if (canAccess) {
         socket?.emit("group:join", { groupId: id });
@@ -283,6 +296,7 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
     setSelected(null);
     setDetail(null);
     setTurns([]);
+    setMeetingInfo(null);
   }, [socket]);
 
   const act = useCallback(
@@ -387,6 +401,8 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
     );
   // One tap: revoke every guest microphone at the SFU and broadcast `groupMuteAll`.
   const muteAllGuests = () => act((id) => apiFetch(`/groups/${id}/meeting/mute-all`, { method: "POST" }));
+  // One tap: restore guest microphone permissions at the SFU and broadcast `groupAllowMics`.
+  const allowGuestMics = () => act((id) => apiFetch(`/groups/${id}/meeting/allow-mics`, { method: "POST" }));
 
 
   const decideJoinRequest = useCallback(
@@ -846,6 +862,29 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
       const byMe = String(payload?.by ?? "") === currentUserId;
       if (!byMe && recRef.current) void stopSpeaking();
     };
+    const onAllowMics = (payload) => {
+      if (!sameGroup(payload)) return;
+      setAllowMicsAt((value) => value + 1);
+    };
+    const onMeeting = (payload) => {
+      if (!sameGroup(payload)) return;
+      const nextStatus = payload?.status || "idle";
+      setMeetingInfo((prev) => ({
+        ...(prev || {}),
+        groupId: String(payload.groupId),
+        status: nextStatus,
+        roomName: payload.roomName || prev?.roomName || "",
+        startedAt: payload.startedAt || prev?.startedAt || null,
+        participants: nextStatus === "ended" ? [] : prev?.participants || [],
+      }));
+      if (nextStatus === "live" && payload?.groupId) {
+        void apiFetch(`/groups/${payload.groupId}/meeting`)
+          .then((res) => {
+            if (groupIdRef.current === String(payload.groupId) && res?.data) setMeetingInfo(res.data);
+          })
+          .catch(() => {});
+      }
+    };
     const onHands = (payload) => {
       // Best-effort resync: a transient failure must never become an unhandled rejection.
       if (sameGroup(payload)) void refreshDetail(payload.groupId).catch(() => {});
@@ -954,6 +993,8 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
     socket.on("groupFloor", onFloor);
     socket.on("groupOfficial", onOfficial);
     socket.on("groupMuteAll", onMuteAll);
+    socket.on("groupAllowMics", onAllowMics);
+    socket.on("groupMeeting", onMeeting);
     socket.on("groupHands", onHands);
     socket.on("groupTurn", onTurn);
     socket.on("groupMembership", onMembership);
@@ -965,6 +1006,8 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
       socket.off("groupFloor", onFloor);
       socket.off("groupOfficial", onOfficial);
       socket.off("groupMuteAll", onMuteAll);
+      socket.off("groupAllowMics", onAllowMics);
+      socket.off("groupMeeting", onMeeting);
       socket.off("groupHands", onHands);
       socket.off("groupTurn", onTurn);
       socket.off("groupMembership", onMembership);
@@ -1023,9 +1066,11 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
     floor,
     iHoldFloor,
     currentUserId,
-    // Room mode + the host "mute all" stamp (the meeting panel watches it).
+    // Room mode + host mute/allow stamps + live meeting info.
     officialMode,
     muteAllAt,
+    allowMicsAt,
+    meetingInfo,
     speakerStatus: effectiveSpeakerStatus,
     connectionStatus,
     recovered,
@@ -1048,9 +1093,10 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
     removeHand,
     clearHands,
     setTurnLimit,
-    // Show controls: mode toggle + one-tap guest mute (moderator only, re-authorized).
+    // Show controls: mode toggle + one-tap guest mute/restore (moderator only, re-authorized).
     setOfficialMode,
     muteAllGuests,
+    allowGuestMics,
     decideJoinRequest,
     createGroup,
     startSpeaking,

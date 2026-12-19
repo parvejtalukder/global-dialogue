@@ -151,6 +151,10 @@ const dispatch = async ({ method, path, actor, body, request, query = {} }) => {
     if (rest[0] === "mute-all" && method === "POST") {
       return { data: await svc.muteAllGuests({ actor, groupId }) };
     }
+    // POST /meeting/allow-mics -> ADMIN: restore guest microphone permissions at the SFU.
+    if (rest[0] === "allow-mics" && method === "POST") {
+      return { data: await svc.allowGuestMics({ actor, groupId }) };
+    }
     throw new ApiError(405, "Method not allowed.");
   }
 

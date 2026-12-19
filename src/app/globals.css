@@ -132,6 +132,29 @@ body {
   --sidebar-ring: oklch(0.556 0 0);
 }
 
+@keyframes meeting-reaction-float {
+  0% {
+    opacity: 0;
+    transform: translateY(12px) scale(0.75);
+  }
+  15% {
+    opacity: 1;
+    transform: translateY(-6px) scale(1.08);
+  }
+  80% {
+    opacity: 1;
+    transform: translateY(-96px) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-136px) scale(0.92);
+  }
+}
+
+.animate-meeting-reaction {
+  animation: meeting-reaction-float 3.2s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
 @layer base {
   * {
     @apply border-border outline-ring/50;

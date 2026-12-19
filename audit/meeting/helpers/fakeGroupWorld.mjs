@@ -159,6 +159,7 @@ export const createGroupWorld = ({
   readers = ["en", "hi"],
   translateManyImpl = null,
   muteAllGuestsImpl = null,
+  allowGuestMicsImpl = null,
 } = {}) => {
   const store = {
     groups: [],
@@ -213,6 +214,7 @@ export const createGroupWorld = ({
   const singleCalls = [];
   const batchCalls = [];
   const muteAllCalls = [];
+  const allowMicsCalls = [];
   const translateText = async (text, source, target, options = {}) => {
     singleCalls.push({ source, target, mode: options.mode });
     return `[${target}] ${String(text).length}`;
@@ -230,11 +232,17 @@ export const createGroupWorld = ({
     translateText,
     translateMany,
     runTranslation: null,
-    // SFU "mute all guests": recorded so a test can assert the moderator sweep reached it.
+    // SFU "mute all guests" / restore guest mics: recorded so tests can assert the sweep reached it.
     muteAllMeetingParticipants: muteAllGuestsImpl
       ? async (args) => {
           muteAllCalls.push(args);
           return muteAllGuestsImpl(args);
+        }
+      : null,
+    allowGuestMeetingParticipants: allowGuestMicsImpl
+      ? async (args) => {
+          allowMicsCalls.push(args);
+          return allowGuestMicsImpl(args);
         }
       : null,
     getIO: () => ({
@@ -256,6 +264,7 @@ export const createGroupWorld = ({
     singleCalls,
     batchCalls,
     muteAllCalls,
+    allowMicsCalls,
     group: () => store.groups.find((row) => String(row._id) === String(groupId)),
     turn: (turnId) => store.group_turns.find((row) => String(row.turnId) === String(turnId)),
     start: (actor, sessionId) => service.startRecording({ actor, groupId, turnId: null, sessionId }),

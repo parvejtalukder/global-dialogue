@@ -49,5 +49,9 @@ export const groupService = () =>
       const { meetingService } = await import("./meetingFactory.js");
       return meetingService().muteAllGuests(args);
     },
+    allowGuestMeetingParticipants: async (args) => {
+      const { meetingService } = await import("./meetingFactory.js");
+      return meetingService().allowGuestMics(args);
+    },
   });
 

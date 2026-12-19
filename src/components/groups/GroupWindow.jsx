@@ -11,6 +11,7 @@ import {
   Mic,
   MoveRight,
   Pencil,
+  Radio,
   Send,
   Settings,
   Timer,
@@ -244,6 +245,8 @@ const GroupWindow = ({
   onRemove,
   onAssignAdmin,
   onDecide,
+  onRaiseHand,
+  onLowerHand,
   onRemoveHand,
   onClearHands,
   onSetTurnLimit,
@@ -256,11 +259,14 @@ const GroupWindow = ({
   isSystemAdmin,
   connectionStatus = "connected",
   recovered = 0,
-  // SHOW CONTROLS (moderator) + the host "mute all" broadcast stamp.
+  // SHOW CONTROLS (moderator) + the host "mute all" / "allow mics" broadcast stamps.
   officialMode = true,
   muteAllAt = 0,
+  allowMicsAt = 0,
+  meetingInfo = null,
   onSetOfficialMode,
   onMuteAll,
+  onAllowGuestMics,
   // Reported upward so the chat page can retire the leftmost list while the meeting is open.
   onMeetingOpenChange,
 }) => {
@@ -452,9 +458,12 @@ const GroupWindow = ({
             groupId={group._id}
             groupName={group.name}
             members={members}
+            turns={turns}
+            hands={orderedHands}
             floorSpeakerId={speakerId}
             hostSpeakerId={hostMember?.userId || null}
             currentUserId={currentUserId}
+            readerLanguage={readingLanguage}
             isAdmin={isAdmin}
             canSpeak={canSpeakInMeeting}
             speaking={speaking}
@@ -462,10 +471,19 @@ const GroupWindow = ({
             onStop={onStop}
             officialMode={officialMode}
             muteAllAt={muteAllAt}
+            allowMicsAt={allowMicsAt}
+            meetingInfo={meetingInfo}
+            onRaiseHand={isMember ? onRaiseHand : undefined}
+            onLowerHand={isMember ? onLowerHand : undefined}
+            onRemoveHand={isAdmin ? onRemoveHand : undefined}
+            onClearHands={isAdmin ? onClearHands : undefined}
+            onGrantFloor={isAdmin ? onGrant : undefined}
             onToggleOfficialMode={isAdmin ? onSetOfficialMode : undefined}
             officialBusy={Boolean(busy)}
             onMuteAll={isAdmin ? onMuteAll : undefined}
             muteAllBusy={Boolean(busy)}
+            onAllowGuestMics={isAdmin ? onAllowGuestMics : undefined}
+            allowMicsBusy={Boolean(busy)}
             onMeetingConnectedChange={setMeetingConnected}
             onClose={closeMeeting}
           />
@@ -534,14 +552,22 @@ const GroupWindow = ({
             onClick={() => (meetingOpen ? closeMeeting() : openMeeting())}
             aria-pressed={meetingOpen}
             aria-label={meetingOpen ? "Close video meeting" : "Open video meeting"}
-            title="Video meeting"
+            title={meetingInfo?.status === "live" ? "Virtual Show is live — click to join" : "Video meeting"}
             className={`relative flex h-11 w-11 items-center justify-center rounded-xl focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
-              meetingOpen ? "bg-amber-100 text-amber-700" : "text-slate-600 hover:bg-slate-100"
+              meetingOpen
+                ? "bg-amber-100 text-amber-700"
+                : meetingInfo?.status === "live"
+                ? "bg-rose-50 text-rose-600 hover:bg-rose-100"
+                : "text-slate-600 hover:bg-slate-100"
             }`}
           >
             <Video className="h-5 w-5" />
-            {meetingOpen && (
-              <span className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-emerald-500" />
+            {(meetingOpen || meetingInfo?.status === "live") && (
+              <span
+                className={`absolute right-1.5 top-1.5 h-2.5 w-2.5 rounded-full ${
+                  meetingOpen ? "bg-emerald-500" : "animate-pulse bg-rose-500"
+                }`}
+              />
             )}
           </button>
         )}
@@ -554,6 +580,32 @@ const GroupWindow = ({
           <Ellipsis className="h-5 w-5" />
         </button>
       </header>
+
+      {meetingEnabled && !meetingOpen && meetingInfo?.status === "live" && (
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-amber-200 bg-gradient-to-r from-amber-50 via-rose-50/60 to-amber-50 px-3 py-2 sm:px-6">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-rose-100 text-rose-600">
+              <Radio className="h-3.5 w-3.5 animate-pulse" aria-hidden="true" />
+            </span>
+            <p className="truncate text-xs font-semibold text-slate-800">
+              Virtual Show is live
+              {Array.isArray(meetingInfo?.participants) && meetingInfo.participants.length > 0
+                ? ` · ${meetingInfo.participants.length} participant${
+                    meetingInfo.participants.length === 1 ? "" : "s"
+                  } in call`
+                : ""}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={openMeeting}
+            className="flex shrink-0 items-center gap-1.5 rounded-xl bg-amber-500 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-amber-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+          >
+            <Video className="h-3.5 w-3.5" aria-hidden="true" />
+            Join Show
+          </button>
+        </div>
+      )}
 
       {languageNotice && (
         <p
@@ -575,6 +627,7 @@ const GroupWindow = ({
           currentUserId={currentUserId}
           readerLanguage={readingLanguage}
           officialMode={officialMode}
+          groupName={group.name}
           className="min-h-0 flex-1"
         />
       )}

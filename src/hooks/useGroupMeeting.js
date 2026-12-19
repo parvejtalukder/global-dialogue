@@ -13,7 +13,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import apiFetch from "@/utils/apiFetch";
 import {
+  MEETING_DATA_TOPICS,
   MEETING_STATUS,
+  decodeMeetingReaction,
+  encodeMeetingReaction,
   parseParticipantMetadata,
   resolveMicPolicy,
   resolveSpeakingIds,
@@ -40,6 +43,12 @@ const serializeParticipants = (room) => {
     const meta = parseParticipantMetadata(participant.metadata);
     const identity = String(participant.identity ?? "");
     if (!identity) return;
+    const cameraPub = participant.getTrackPublication?.("camera");
+    const screenPub = participant.getTrackPublication?.("screen_share");
+    const cameraActive = Boolean(participant.isCameraEnabled) && !cameraPub?.isMuted;
+    const screenActive =
+      Boolean(participant.isScreenShareEnabled) ||
+      (Boolean(screenPub?.track) && !screenPub?.isMuted);
     list.push({
       identity,
       name: participant.name || meta.displayName || (isLocal ? "You" : "Member"),
@@ -48,6 +57,12 @@ const serializeParticipants = (room) => {
       isLocal: Boolean(isLocal),
       micEnabled: Boolean(participant.isMicrophoneEnabled),
       cameraEnabled: Boolean(participant.isCameraEnabled),
+      screenShareEnabled: screenActive,
+      cameraTrackSid: cameraActive ? String(cameraPub?.trackSid || cameraPub?.track?.sid || "cam") : null,
+      screenShareTrackSid: screenActive
+        ? String(screenPub?.trackSid || screenPub?.track?.sid || "screen")
+        : null,
+      connectionQuality: participant.connectionQuality || "unknown",
     });
   };
   push(room.localParticipant, true);
@@ -56,6 +71,17 @@ const serializeParticipants = (room) => {
     remotes.forEach((participant) => push(participant, false));
   }
   return list;
+};
+
+const canPublishMicFromRoom = (room) => {
+  const perms = room?.localParticipant?.permissions;
+  if (!perms) return true;
+  if (perms.canPublish === false) return false;
+  const sources = perms.canPublishSources;
+  if (!Array.isArray(sources) || sources.length === 0) return true;
+  return sources.some(
+    (source) => source === "microphone" || source === 2 || String(source).toLowerCase() === "microphone"
+  );
 };
 
 const useGroupMeeting = ({
@@ -76,9 +102,16 @@ const useGroupMeeting = ({
   const [activeSpeakerIds, setActiveSpeakerIds] = useState([]);
   const [micEnabled, setMicEnabled] = useState(false);
   const [cameraEnabled, setCameraEnabled] = useState(false);
+  const [screenShareEnabled, setScreenShareEnabled] = useState(false);
+  const [micPermissionAllowed, setMicPermissionAllowed] = useState(true);
   const [roomName, setRoomName] = useState("");
   const [canPlaybackAudio, setCanPlaybackAudio] = useState(true);
-  // Bumped on every room event so tiles re-attach their media elements.
+  const [connectedAt, setConnectedAt] = useState(null);
+  const [reactions, setReactions] = useState([]);
+  const [devices, setDevices] = useState({ audioInputs: [], videoInputs: [] });
+  const [activeAudioDeviceId, setActiveAudioDeviceId] = useState("");
+  const [activeVideoDeviceId, setActiveVideoDeviceId] = useState("");
+  // Bumped on every room event so non-video metadata stays fresh.
   const [revision, setRevision] = useState(0);
 
   const roomRef = useRef(null);
@@ -88,8 +121,45 @@ const useGroupMeeting = ({
   const mountedRef = useRef(true);
   const leavingRef = useRef(false);
   const joinRef = useRef(null);
+  const reactionTimersRef = useRef(new Set());
 
   const connected = status === MEETING_STATUS.CONNECTED;
+
+  const pushReaction = useCallback(({ senderId, senderName, emoji }) => {
+    if (!emoji) return;
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    setReactions((prev) => [...prev.slice(-14), { id, senderId: String(senderId || ""), senderName: senderName || "Member", emoji, createdAt: Date.now() }]);
+    const timer = setTimeout(() => {
+      reactionTimersRef.current.delete(timer);
+      if (!mountedRef.current) return;
+      setReactions((prev) => prev.filter((item) => item.id !== id));
+    }, 3400);
+    reactionTimersRef.current.add(timer);
+  }, []);
+
+  const refreshDevices = useCallback(async () => {
+    try {
+      const RoomClass = lkRef.current?.Room;
+      let list = [];
+      if (RoomClass?.getLocalDevices) {
+        list = await RoomClass.getLocalDevices(undefined, false);
+      } else if (typeof navigator !== "undefined" && navigator.mediaDevices?.enumerateDevices) {
+        list = await navigator.mediaDevices.enumerateDevices();
+      }
+      const audioInputs = (list || []).filter((d) => d.kind === "audioinput");
+      const videoInputs = (list || []).filter((d) => d.kind === "videoinput");
+      if (mountedRef.current) {
+        setDevices({ audioInputs, videoInputs });
+        const room = roomRef.current;
+        if (room?.getActiveDevice) {
+          setActiveAudioDeviceId(room.getActiveDevice("audioinput") || "");
+          setActiveVideoDeviceId(room.getActiveDevice("videoinput") || "");
+        }
+      }
+    } catch {
+      // device enumeration is best-effort
+    }
+  }, []);
 
   // Read the live room into React state (single source for participants + device flags).
   const sync = useCallback(() => {
@@ -101,6 +171,8 @@ const useGroupMeeting = ({
     setParticipants(serializeParticipants(room));
     setMicEnabled(Boolean(room.localParticipant?.isMicrophoneEnabled));
     setCameraEnabled(Boolean(room.localParticipant?.isCameraEnabled));
+    setScreenShareEnabled(Boolean(room.localParticipant?.isScreenShareEnabled));
+    setMicPermissionAllowed(canPublishMicFromRoom(room));
     setCanPlaybackAudio(room.canPlaybackAudio !== false);
     setRevision((n) => n + 1);
   }, []);
@@ -111,7 +183,7 @@ const useGroupMeeting = ({
     while (host.firstChild) host.removeChild(host.firstChild);
   }, []);
 
-  const join = useCallback(async () => {
+  const join = useCallback(async ({ camera = true, audioDeviceId = "", videoDeviceId = "" } = {}) => {
     if (!groupId) return null;
     if (roomRef.current) return roomRef.current;
     leavingRef.current = false;
@@ -169,10 +241,38 @@ const useGroupMeeting = ({
     on(RoomEvent.ParticipantDisconnected, sync);
     on(RoomEvent.ParticipantNameChanged, sync);
     on(RoomEvent.ParticipantMetadataChanged, sync);
+    on(RoomEvent.ParticipantPermissionsChanged, () => {
+      const allowed = canPublishMicFromRoom(room);
+      setMicPermissionAllowed(allowed);
+      if (!allowed) {
+        setNotice("Your microphone was muted by a host.");
+      }
+      sync();
+    });
+    on(RoomEvent.ConnectionQualityChanged, sync);
+    on(RoomEvent.TrackPublished, sync);
+    on(RoomEvent.TrackUnpublished, sync);
     on(RoomEvent.LocalTrackPublished, sync);
     on(RoomEvent.LocalTrackUnpublished, sync);
     on(RoomEvent.TrackMuted, sync);
     on(RoomEvent.TrackUnmuted, sync);
+    on(RoomEvent.LocalAudioSilenceDetected, () => {
+      setNotice("Your microphone appears silent — check your selected audio device.");
+    });
+    on(RoomEvent.Reconnecting, () => setStatus(MEETING_STATUS.RECONNECTING));
+    on(RoomEvent.Reconnected, () => {
+      setStatus(MEETING_STATUS.CONNECTED);
+      sync();
+    });
+    on(RoomEvent.DataReceived, (payload, participant, _kind, topic) => {
+      const decoded = decodeMeetingReaction(payload, topic);
+      if (!decoded) return;
+      pushReaction({
+        senderId: participant?.identity || "",
+        senderName: participant?.name || "Member",
+        emoji: decoded.emoji,
+      });
+    });
     on(RoomEvent.ActiveSpeakersChanged, (speakers) =>
       setActiveSpeakerIds((speakers || []).map((p) => String(p?.identity ?? "")).filter(Boolean))
     );
@@ -209,6 +309,8 @@ const useGroupMeeting = ({
       setActiveSpeakerIds([]);
       setMicEnabled(false);
       setCameraEnabled(false);
+      setScreenShareEnabled(false);
+      setConnectedAt(null);
       if (leavingRef.current) {
         setStatus(MEETING_STATUS.IDLE);
         return;
@@ -234,21 +336,29 @@ const useGroupMeeting = ({
         // the panel offers a "tap to enable audio" fallback when this fails
       }
       retryRef.current = 0;
-      // VIDEO ON (a meeting is a video room), MICROPHONE OFF: speaking is floor-gated.
-      try {
-        await room.localParticipant.setCameraEnabled(true);
-      } catch {
-        // no camera / permission denied - joining with audio only is still valid
+      if (audioDeviceId && room.switchActiveDevice) {
+        await room.switchActiveDevice("audioinput", audioDeviceId).catch(() => {});
+      }
+      if (videoDeviceId && room.switchActiveDevice) {
+        await room.switchActiveDevice("videoinput", videoDeviceId).catch(() => {});
+      }
+      // Respect pre-join camera choice (default ON), MICROPHONE OFF.
+      if (camera !== false) {
+        try {
+          await room.localParticipant.setCameraEnabled(true);
+        } catch {
+          // no camera / permission denied - joining with audio only is still valid
+        }
       }
       try {
         await room.localParticipant.setMicrophoneEnabled(false);
       } catch {
         // ignore
       }
+      setConnectedAt(Date.now());
       setStatus(MEETING_STATUS.CONNECTED);
-      // Nobody is "muted until they hold the floor" any more: a show is concurrent and a lobby is
-      // an open call, so the mic starts OFF (no surprise echo) but is free to open.
       sync();
+      void refreshDevices();
       return room;
     } catch (err) {
       setStatus(MEETING_STATUS.ERROR);
@@ -261,7 +371,7 @@ const useGroupMeeting = ({
       roomRef.current = null;
       return null;
     }
-  }, [groupId, detachAudio, sync]);
+  }, [groupId, detachAudio, sync, pushReaction, refreshDevices]);
 
   // Keep the latest `join` reachable from the Disconnected handler (which is registered
   // once) without re-subscribing the room on every render.
@@ -279,6 +389,10 @@ const useGroupMeeting = ({
     setActiveSpeakerIds([]);
     setMicEnabled(false);
     setCameraEnabled(false);
+    setScreenShareEnabled(false);
+    setMicPermissionAllowed(true);
+    setConnectedAt(null);
+    setReactions([]);
     setNotice("");
     setError("");
     setStatus(MEETING_STATUS.IDLE);
@@ -320,6 +434,10 @@ const useGroupMeeting = ({
     const room = roomRef.current;
     if (!room || !connected) return false;
     const target = Boolean(next);
+    if (target && !canPublishMicFromRoom(room)) {
+      setNotice("Your microphone is muted by the host. Raise your hand or wait for host approval.");
+      return false;
+    }
     const policy = resolveMicPolicy({ participant: true, officialMode });
     if (!policy.allowed) {
       setNotice(policy.notice);
@@ -335,6 +453,85 @@ const useGroupMeeting = ({
       return micEnabled;
     }
   }, [connected, micEnabled, officialMode]);
+
+  // SCREEN SHARE — lets any participant present their screen or window.
+  const toggleScreenShare = useCallback(async () => {
+    const room = roomRef.current;
+    if (!room || !connected) return false;
+    const next = !screenShareEnabled;
+    try {
+      if (typeof room.localParticipant?.setScreenShareEnabled === "function") {
+        await room.localParticipant.setScreenShareEnabled(next, { audio: true });
+      } else if (typeof room.localParticipant?.setTrackEnabled === "function") {
+        await room.localParticipant.setTrackEnabled("screen_share", next, { audio: true });
+      } else {
+        setNotice("Screen sharing is unavailable in this browser.");
+        return false;
+      }
+      setScreenShareEnabled(next);
+      setNotice("");
+      sync();
+      return next;
+    } catch (err) {
+      // User cancelling the browser screen picker throws NotAllowedError/AbortError — don't spam alarming errors.
+      const msg = String(err?.message || "");
+      if (!/cancel|abort|permission denied by system/i.test(msg)) {
+        setNotice(msg || "Could not toggle screen share.");
+      }
+      return screenShareEnabled;
+    }
+  }, [connected, screenShareEnabled, sync]);
+
+  // LIVE EMOJI REACTIONS over LiveKit DataChannel.
+  const sendReaction = useCallback(async (emoji) => {
+    const room = roomRef.current;
+    if (!room || !connected) return false;
+    const bytes = encodeMeetingReaction(emoji);
+    if (!bytes) return false;
+    pushReaction({
+      senderId: String(room.localParticipant?.identity || currentUserId || ""),
+      senderName: room.localParticipant?.name || "You",
+      emoji,
+    });
+    try {
+      await room.localParticipant.publishData(bytes, {
+        reliable: false,
+        topic: MEETING_DATA_TOPICS.REACTION,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }, [connected, currentUserId, pushReaction]);
+
+  // DEVICE SWITCHING (in-call mic / camera selector).
+  const switchAudioDevice = useCallback(async (deviceId) => {
+    const room = roomRef.current;
+    if (!room?.switchActiveDevice || !deviceId) return false;
+    try {
+      await room.switchActiveDevice("audioinput", deviceId);
+      setActiveAudioDeviceId(deviceId);
+      setNotice("");
+      return true;
+    } catch (err) {
+      setNotice(err?.message || "Could not switch microphone.");
+      return false;
+    }
+  }, []);
+
+  const switchVideoDevice = useCallback(async (deviceId) => {
+    const room = roomRef.current;
+    if (!room?.switchActiveDevice || !deviceId) return false;
+    try {
+      await room.switchActiveDevice("videoinput", deviceId);
+      setActiveVideoDeviceId(deviceId);
+      setNotice("");
+      return true;
+    } catch (err) {
+      setNotice(err?.message || "Could not switch camera.");
+      return false;
+    }
+  }, []);
 
   // HOST ACTION: "Mute all guests" closes THIS client's microphone immediately (the SFU also
   // revokes the publish permission, but the UI must never look unmuted while it is silent).
@@ -399,8 +596,11 @@ const useGroupMeeting = ({
   // Unmount cleanup (route change, logout, drawer close with the panel unmounted).
   useEffect(() => {
     mountedRef.current = true;
+    const timers = reactionTimersRef.current;
     return () => {
       mountedRef.current = false;
+      for (const timer of timers) clearTimeout(timer);
+      timers.clear();
       const room = roomRef.current;
       roomRef.current = null;
       if (room) {
@@ -419,11 +619,9 @@ const useGroupMeeting = ({
     audioHostRef.current = element;
   }, []);
 
-  // Imperative camera attachment. CALLED FROM AN EFFECT by the tile (never during render):
-  // `livekit-client` is an imperative media API, so attaching/detaching is inherently
-  // imperative. `elementClassName` lets the big spotlight use `object-contain` (no cropped
-  // faces) while bubbles keep `object-cover`. Returns the detach function for the cleanup.
-  const attachCamera = useCallback((identity, host, elementClassName = "h-full w-full object-cover") => {
+  // Imperative track attachment (camera or screen_share). Reuses an already-attached element
+  // matching `trackSid` so unaffected tiles never blink when other participants join or mute.
+  const attachTrack = useCallback((identity, host, { source = "camera", className = "h-full w-full object-cover" } = {}) => {
     const room = roomRef.current;
     if (!room || !host) return () => {};
     const id = String(identity ?? "");
@@ -431,14 +629,29 @@ const useGroupMeeting = ({
       String(room.localParticipant?.identity ?? "") === id
         ? room.localParticipant
         : room.remoteParticipants?.get?.(id) ?? null;
-    const publication = participant?.getTrackPublication?.("camera");
+    const publication = participant?.getTrackPublication?.(source);
     const track = publication?.track;
     if (!track || publication?.isMuted) return () => {};
+    const trackSid = String(publication?.trackSid || track?.sid || source);
+    const existing = host.querySelector?.(`[data-track-sid="${CSS.escape ? CSS.escape(trackSid) : trackSid}"]`);
+    if (existing) {
+      existing.className = className;
+      return () => {
+        try {
+          track.detach(existing);
+          existing.remove();
+        } catch {
+          // ignore
+        }
+      };
+    }
+    while (host.firstChild) host.removeChild(host.firstChild);
     let element = null;
     try {
       element = track.attach();
       element.setAttribute("playsinline", "true");
-      element.className = elementClassName;
+      element.dataset.trackSid = trackSid;
+      element.className = className;
       host.appendChild(element);
     } catch {
       return () => {};
@@ -454,6 +667,18 @@ const useGroupMeeting = ({
       }
     };
   }, []);
+
+  const attachCamera = useCallback(
+    (identity, host, elementClassName = "h-full w-full object-cover") =>
+      attachTrack(identity, host, { source: "camera", className: elementClassName }),
+    [attachTrack]
+  );
+
+  const attachScreenShare = useCallback(
+    (identity, host, elementClassName = "h-full w-full object-contain") =>
+      attachTrack(identity, host, { source: "screen_share", className: elementClassName }),
+    [attachTrack]
+  );
 
   const dismissNotice = useCallback(() => setNotice(""), []);
 
@@ -480,14 +705,22 @@ const useGroupMeeting = ({
     speakingIds,
     micEnabled,
     cameraEnabled,
+    screenShareEnabled,
+    micPermissionAllowed,
     roomName,
     canPlaybackAudio,
+    connectedAt,
+    reactions,
+    devices,
+    activeAudioDeviceId,
+    activeVideoDeviceId,
     revision,
     localParticipant,
-    // Callback ref for the hidden audio host + the imperative camera attach. No REF OBJECT
-    // is returned, so consumers never read a ref during render.
+    // Callback ref for the hidden audio host + imperative track attachers.
     setAudioHost,
+    attachTrack,
     attachCamera,
+    attachScreenShare,
     join,
     leave,
     toggleMic,
@@ -495,6 +728,11 @@ const useGroupMeeting = ({
     // Host-driven force mute ("Mute all guests"): closes the local microphone right away.
     forceMute,
     toggleCamera,
+    toggleScreenShare,
+    sendReaction,
+    refreshDevices,
+    switchAudioDevice,
+    switchVideoDevice,
     enableAudioPlayback,
     dismissNotice,
     // The room mode this hook is driving: `true` = official (floor + transcription),

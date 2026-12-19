@@ -297,13 +297,15 @@ export const MEETING_BUBBLE_PAGE_SIZE = { desktop: 12, mobile: 8 };
 // WHO OWNS THE BIG SPOTLIGHT.
 //
 // Precedence, and the reason for it:
+// Spotlight priority:
 //   1. a MANUAL PIN (the viewer explicitly chose someone) - always wins;
-//   2. a LiveKit ACTIVE SPEAKER (native audio levels) - in a show, the person TALKING is the
+//   2. an ACTIVE SCREEN SHARER (presentation takes the big stage automatically);
+//   3. a LiveKit ACTIVE SPEAKER (native audio levels) - in a show, the person TALKING is the
 //      person to watch, and the stage switches smoothly as the audio moves between speakers;
-//   3. the FLOOR holder / HOST (the moderated speaker, or the room's host when nobody is loud);
-//   4. SELF-FALLBACK: with nobody speaking, show the local user large, so the stage is never
+//   4. the FLOOR holder / HOST (the moderated speaker, or the room's host when nobody is loud);
+//   5. SELF-FALLBACK: with nobody speaking, show the local user large, so the stage is never
 //      empty and the viewer can check their own camera;
-//   5. the first participant, purely so a silent room still renders something.
+//   6. the first participant, purely so a silent room still renders something.
 // Returns the participant OBJECT (or null for an empty room).
 export const pickSpotlight = ({
   participants = [],
@@ -320,6 +322,7 @@ export const pickSpotlight = ({
 
   return (
     find(pinnedId) ||
+    list.find((p) => Boolean(p?.screenShareEnabled)) ||
     (activeSpeakerIds || []).map((id) => find(id)).find(Boolean) ||
     find(floorSpeakerId) ||
     find(hostSpeakerId) ||
@@ -464,12 +467,15 @@ export const buildCaptionFeed = ({ turns = [], readerLanguage = "", limit = CAPT
     // A thin realtime payload can carry the placeholder as its only readable text even when the
     // `isDeleted` flag has not been merged yet - filter by CONTENT as well as by flag.
     if (!text || isTombstoneText(text)) continue;
+    const speakerLanguage = turn.speakerLanguage ? String(turn.speakerLanguage).trim().toLowerCase() : null;
     feed.push({
       turnId: turn.turnId,
       speakerId: String(turn.speakerId ?? ""),
       live: turn.state !== "final",
       translated,
       text,
+      originalText: original,
+      speakerLanguage,
       language: translated ? String(readerLanguage || "").toLowerCase() : null,
       updatedAt: turn.updatedAt || turn.createdAt || null,
     });
@@ -504,4 +510,91 @@ export const meetingShellLayout = ({ meetingOpen = false } = {}) => {
     chatVisible: !open,
     composerVisible: !open,
   };
+};
+
+// ---- INTERACTIVE MEET ENHANCEMENTS (layout, reactions, timer, transcript export) -------
+export const MEETING_LAYOUT_MODES = { SPOTLIGHT: "spotlight", GRID: "grid" };
+
+export const REACTION_EMOJIS = ["👍", "👏", "❤️", "😂", "😮", "🎉"];
+const REACTION_EMOJI_SET = new Set(REACTION_EMOJIS);
+
+export const MEETING_DATA_TOPICS = { REACTION: "meeting:reaction" };
+
+// Encode a reaction for LiveKit DataChannel (`Uint8Array`). Returns null for unsupported input.
+export const encodeMeetingReaction = (emoji) => {
+  const clean = String(emoji ?? "").trim();
+  if (!REACTION_EMOJI_SET.has(clean)) return null;
+  const json = JSON.stringify({ type: "reaction", emoji: clean, at: Date.now() });
+  return new TextEncoder().encode(json);
+};
+
+// Decode an incoming LiveKit DataChannel payload safely. Only known reactions pass through.
+export const decodeMeetingReaction = (payload, topic = MEETING_DATA_TOPICS.REACTION) => {
+  if (topic && topic !== MEETING_DATA_TOPICS.REACTION) return null;
+  if (!payload) return null;
+  try {
+    const raw =
+      typeof payload === "string"
+        ? payload
+        : new TextDecoder().decode(payload instanceof Uint8Array ? payload : new Uint8Array(payload));
+    const parsed = JSON.parse(raw);
+    if (!parsed || parsed.type !== "reaction") return null;
+    const emoji = String(parsed.emoji ?? "").trim();
+    if (!REACTION_EMOJI_SET.has(emoji)) return null;
+    return { type: "reaction", emoji };
+  } catch {
+    return null;
+  }
+};
+
+// Format live call duration (`mm:ss`, or `h:mm:ss` for >= 1h).
+export const formatMeetingDuration = (elapsedMs) => {
+  const totalSeconds = Math.max(0, Math.floor((Number(elapsedMs) || 0) / 1000));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const mm = String(minutes).padStart(2, "0");
+  const ss = String(seconds).padStart(2, "0");
+  return hours > 0 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`;
+};
+
+// Format the caption feed as clean plain text for one-click transcript copy/export.
+export const formatCaptionTranscript = ({
+  feed = [],
+  memberById = null,
+  currentUserId = "",
+  groupName = "Virtual Show",
+} = {}) => {
+  if (!Array.isArray(feed) || feed.length === 0) return "";
+  const lookup =
+    memberById instanceof Map
+      ? memberById
+      : new Map(
+          Array.isArray(memberById) ? memberById.map((m) => [String(m?.userId ?? ""), m]) : []
+        );
+  const lines = [`${groupName || "Virtual Show"} — Live Transcript`];
+  for (const item of feed) {
+    if (!item?.text) continue;
+    const mine = String(item.speakerId ?? "") === String(currentUserId ?? "");
+    const member = lookup.get(String(item.speakerId ?? ""));
+    const speaker = mine ? "You" : member?.displayName || "Speaker";
+    let stamp = "";
+    if (item.updatedAt) {
+      try {
+        stamp = `[${new Date(item.updatedAt).toLocaleTimeString([], {
+          hour: "2-digit",
+          minute: "2-digit",
+        })}] `;
+      } catch {
+        stamp = "";
+      }
+    }
+    const line = `${stamp}${speaker}: ${item.text}`;
+    if (item.translated && item.originalText && item.originalText !== item.text) {
+      lines.push(`${line} (${item.originalText})`);
+    } else {
+      lines.push(line);
+    }
+  }
+  return lines.join("\n");
 };

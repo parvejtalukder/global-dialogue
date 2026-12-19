@@ -200,8 +200,9 @@ export const createGroupService = ({
   revokeMeetingParticipant = null,
   // Best-effort SFU microphone sync when an admin flips Official mode (meetingFactory).
   syncOfficialModeMedia = null,
-  // Best-effort SFU "mute all guests" (meetingFactory). Never fails the moderator action.
+  // Best-effort SFU "mute all guests" / restore guest mics (meetingFactory). Never fails the moderator action.
   muteAllMeetingParticipants = null,
+  allowGuestMeetingParticipants = null,
   now = () => new Date(),
 }) => {
   const col = async (name) => (await getDB()).collection(name);
@@ -959,6 +960,29 @@ export const createGroupService = ({
     };
     emit(`group:${groupId}`, "groupMuteAll", payload);
     return { ...result, muted: payload.muted, broadcast: true };
+  }
+
+  // ---- ALLOW GUEST MICS (moderator) ----------------------------------------------------
+  // Restores microphone permissions at the SFU after "Mute all guests" and notifies
+  // connected clients so any "muted by host" state clears immediately.
+  async function allowGuestMics({ actor, groupId }) {
+    await requireGroupAdmin(groupId, actor);
+    let result = { restored: 0, unsupported: true };
+    if (typeof allowGuestMeetingParticipants === "function") {
+      try {
+        result = await allowGuestMeetingParticipants({ groupId: String(groupId) });
+      } catch {
+        result = { restored: 0, unsupported: false, failed: true };
+      }
+    }
+    const payload = {
+      groupId: String(groupId),
+      by: String(actor._id),
+      restored: Number(result?.restored) || 0,
+      at: now(),
+    };
+    emit(`group:${groupId}`, "groupAllowMics", payload);
+    return { ...result, restored: payload.restored, broadcast: true };
   }
 
   // ---- floor (server-authoritative, monotonic turn ids) ----
@@ -2325,8 +2349,9 @@ export const createGroupService = ({
     setTurnLimit,
     // Official dialogue <-> open call (moderator only).
     setOfficialMode,
-    // Moderator: revoke/close every guest microphone in one tap.
+    // Moderator: revoke/close every guest microphone in one tap, or restore guest mics.
     muteAllGuests,
+    allowGuestMics,
     listHands,
     // Typed (floor-gated) messaging: send text/image, edit my own text, delete.
     sendGroupText,

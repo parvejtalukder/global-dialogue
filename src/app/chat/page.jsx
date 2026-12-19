@@ -162,6 +162,8 @@ const Chat = () => {
               onRemove={groups.removeMember}
               onAssignAdmin={groups.assignAdmin}
               onDecide={groups.decideJoinRequest}
+              onRaiseHand={groups.raiseHand}
+              onLowerHand={groups.lowerHand}
               onRemoveHand={groups.removeHand}
               onClearHands={groups.clearHands}
               onSetTurnLimit={groups.setTurnLimit}
@@ -175,8 +177,11 @@ const Chat = () => {
               recovered={groups.recovered}
               officialMode={groups.officialMode}
               muteAllAt={groups.muteAllAt}
+              allowMicsAt={groups.allowMicsAt}
+              meetingInfo={groups.meetingInfo}
               onSetOfficialMode={groups.setOfficialMode}
               onMuteAll={groups.muteAllGuests}
+              onAllowGuestMics={groups.allowGuestMics}
               onMeetingOpenChange={setMeetingOpen}
             />
           ) : (
