@@ -7,9 +7,9 @@
 // - Authorization is the SAME membership policy as the rest of the group product:
 //   `requireParticipation` (active member OR system admin) is INJECTED from groups.js so
 //   there is one implementation, not two that can drift.
-// - Speaking is aligned with the existing FLOOR: `canSpeak` is true for the current floor
-//   holder and for group/system admins (who may always moderate by voice). Everyone else
-//   joins able to see and hear, but muted.
+// - `canSpeak` is true for every participant in the pre-show lobby, and for moderators
+//   during a Live Show. Concurrent speakers may still unmute; mute-all skips `moderator`.
+//   A reminted token honours `guestMicsMuted` so a reconnect cannot restore a guest mic.
 // - Credentials never leave the server: `issueToken` is injected (the real implementation
 //   mints an HS256 JWT locally), and only `{ token, url, roomName }` reaches the client.
 // - Side-band SFU admin calls (remove/delete/list) are BEST-EFFORT: the group lifecycle must
@@ -18,6 +18,7 @@ import { ObjectId } from "mongodb";
 import { ApiError } from "./http.js";
 import { DEFAULT_GROUP_ONLY_MESSAGE, resolveDefaultGroupId } from "./defaultGroup.js";
 import {
+  DEFAULT_PUBLISH_SOURCES,
   buildParticipantMetadata,
   describeConfigFailure,
   meetingRoomName,
@@ -64,13 +65,13 @@ const toOid = (value) => {
 //   the current floor holder speaks, and a group/system admin is always permitted to speak.
 // Everyone else joins as a listener (muted) while retaining full video/audio subscription.
 export const canSpeakInMeeting = ({ actorId, floor, user, membership, officialMode } = {}) => {
-  // OPEN CALL (officialMode === false): there is no floor to hold, so every joined participant
-  // may publish audio. Callers that do not pass the flag keep the strict floor semantics.
+  // OPEN CALL (officialMode === false): every joined participant may publish audio.
   if (officialMode === false) return true;
-  return (
-    String(floor?.speakerId ?? "") === String(actorId ?? "") ||
-    canActAsGroupAdmin({ actorRank: privilegeRank({ user, membership }) })
-  );
+  // LIVE SHOW: concurrent speakers may unmute; `canSpeak` marks moderators so mute-all
+  // can skip hosts/admins without treating a floor spotlight as a mute exemption.
+  void actorId;
+  void floor;
+  return canActAsGroupAdmin({ actorRank: privilegeRank({ user, membership }) });
 };
 
 // Who may publish the MICROPHONE in a SHOW-MODE room? Everyone who is in the call. The rigid
@@ -87,6 +88,7 @@ export const createMeetingService = ({
   // Injected from groups.js: the SAME membership policy as every other group action.
   requireParticipation,
   requireGroupAdmin,
+  recoverStale = null,
   // Injected adapter: ({ apiKey, apiSecret, identity, name, metadata, room, nowMs }) => token
   issueToken,
   // Best-effort SFU administration (no-ops / undefined in tests).
@@ -134,6 +136,9 @@ export const createMeetingService = ({
   async function getMeeting({ actor, groupId }) {
     await assertMeetingGroup(groupId);
     const membership = await requireParticipation(groupId, actor);
+    if (typeof recoverStale === "function") {
+      await recoverStale({ groupId }).catch(() => {});
+    }
     const group = await loadGroup(groupId);
     const gid = toOid(groupId);
     const cfg = readConfig();
@@ -171,6 +176,7 @@ export const createMeetingService = ({
       floor: publicFloorBrief(group.floor),
       // The room mode, so the panel renders the same controls every other client does.
       officialMode: officialModeOf(group),
+      guestMicsMuted: group.guestMicsMuted === true,
       canSpeak: canSpeakInMeeting({
         actorId: actor._id,
         floor: group.floor,
@@ -214,6 +220,7 @@ export const createMeetingService = ({
     );
 
     const officialMode = officialModeOf(group);
+    const moderator = isModeratorInMeeting({ user: actor, membership });
     const canSpeak = canSpeakInMeeting({
       actorId: actor._id,
       floor: group.floor,
@@ -221,12 +228,17 @@ export const createMeetingService = ({
       membership,
       officialMode,
     });
+    const guestMicsMuted = group.guestMicsMuted === true && !moderator;
+    const canPublishSources = guestMicsMuted
+      ? publishSourcesFor({ officialMode: true, canSpeak: false })
+      : [...DEFAULT_PUBLISH_SOURCES];
     const metadata = buildParticipantMetadata({
       displayName: actor.displayName ?? null,
       photoURL: actor.photoURL ?? null,
       language: actor.language ?? null,
       canSpeak,
       officialMode,
+      moderator,
     });
 
     const token = await issueToken({
@@ -238,6 +250,7 @@ export const createMeetingService = ({
       metadata,
       room: roomName,
       nowMs: ts.getTime(),
+      canPublishSources,
     });
 
     emit(`group:${groupId}`, "groupMeeting", {
@@ -256,6 +269,8 @@ export const createMeetingService = ({
       roomName,
       canSpeak,
       officialMode,
+      guestMicsMuted: group.guestMicsMuted === true,
+      canPublishSources,
       floor: publicFloorBrief(group.floor),
       startedAt: meeting?.startedAt || ts,
     };
@@ -379,15 +394,19 @@ export const createMeetingService = ({
         skipped += 1;
         continue;
       }
-      let canSpeak = false;
+      let skipMute = false;
       if (participant?.metadata) {
         try {
-          canSpeak = JSON.parse(participant.metadata)?.canSpeak === true;
+          const meta = JSON.parse(participant.metadata) || {};
+          // Moderators keep their microphone. Legacy tokens only carried `canSpeak`;
+          // new tokens set `moderator` explicitly so a lobby guest (`canSpeak: true`)
+          // is still muted by the host sweep.
+          skipMute = meta.moderator === true || (meta.moderator !== false && meta.canSpeak === true);
         } catch {
-          canSpeak = false;
+          skipMute = false;
         }
       }
-      if (canSpeak) {
+      if (skipMute) {
         skipped += 1;
         continue;
       }

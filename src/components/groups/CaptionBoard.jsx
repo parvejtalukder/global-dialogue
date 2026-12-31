@@ -278,7 +278,7 @@ const CaptionBoard = ({
                         onClick={() => void copyText(item.text, item.turnId)}
                         aria-label="Copy caption"
                         title="Copy caption"
-                        className="ml-auto shrink-0 rounded p-0.5 text-slate-400 opacity-0 transition-opacity hover:text-slate-700 focus:opacity-100 group-hover:opacity-100"
+                        className="ml-auto shrink-0 rounded p-1 text-slate-400 opacity-100 transition-opacity hover:text-slate-700 focus:opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus:opacity-100"
                       >
                         {isCopied ? (
                           <Check className="h-3 w-3 text-emerald-600" />

@@ -500,7 +500,7 @@ const GroupWindow = ({
             : ""
         }`}
       >
-      <header className="flex shrink-0 items-center gap-1.5 border-b border-slate-200 bg-white px-1.5 py-1.5 sm:px-4 sm:py-2">
+      <header className="flex shrink-0 items-center gap-1.5 border-b border-slate-200 bg-white px-1.5 py-1.5 pt-[max(0.375rem,env(safe-area-inset-top))] sm:px-4 sm:py-2">
         <button
           type="button"
           onClick={onClose}

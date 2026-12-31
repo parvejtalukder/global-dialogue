@@ -85,9 +85,11 @@ const matches = (doc, filter = {}) => {
       if ("$exists" in cond && Boolean(value !== undefined) !== Boolean(cond.$exists)) return false;
       if ("$ne" in cond && same(value, cond.$ne)) return false;
       if ("$in" in cond && !cond.$in.some((candidate) => same(value, candidate))) return false;
-      if ("$lt" in cond && !(typeof value === "number" && value < cond.$lt)) return false;
-      if ("$lte" in cond && !(typeof value === "number" && value <= cond.$lte)) return false;
-      if ("$gt" in cond && !(typeof value === "number" && value > cond.$gt)) return false;
+      const comparable = (item) => (item instanceof Date ? item.getTime() : item);
+      if ("$lt" in cond && !(comparable(value) < comparable(cond.$lt))) return false;
+      if ("$lte" in cond && !(comparable(value) <= comparable(cond.$lte))) return false;
+      if ("$gt" in cond && !(comparable(value) > comparable(cond.$gt))) return false;
+      if ("$gte" in cond && !(comparable(value) >= comparable(cond.$gte))) return false;
       continue;
     }
     if (!same(value, cond)) return false;

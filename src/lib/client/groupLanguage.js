@@ -26,8 +26,8 @@ export const READER_HISTORY_MAX_PAGES = 2;
 
 // Stored profile languages are lowercase ISO codes; request bodies and the DB keys
 // in `turn.translations` are compared in that exact shape.
-export const normalizeLanguage = (value) =>
-  typeof value === "string" ? value.trim().toLowerCase() : "";
+export { normalizeLanguage, sameLanguage } from "../shared/language.js";
+import { normalizeLanguage, sameLanguage } from "../shared/language.js";
 
 // The member's reading language: the saved profile language, and nothing else. The
 // room has no manual override any more, so a `chosen` value from an older caller is
@@ -53,7 +53,7 @@ export const historyLanguageRequest = ({ groupId, language, limit = READER_HISTO
 export const shouldRequestHistory = ({ groupId, language, previous } = {}) =>
   Boolean(normalizeLanguage(groupId)) &&
   Boolean(normalizeLanguage(language)) &&
-  normalizeLanguage(language) !== normalizeLanguage(previous);
+  !sameLanguage(language, previous);
 
 // Is there anything a backfill could actually prepare? ONLY turns that already carry text are
 // catalysed, so a fresh or empty room has nothing to prepare. The REQUEST is still sent when the

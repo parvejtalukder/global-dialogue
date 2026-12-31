@@ -483,6 +483,31 @@ export const buildCaptionFeed = ({ turns = [], readerLanguage = "", limit = CAPT
   return feed.slice(-max);
 };
 
+// The speaking client's own live words. CaptionBoard reads `turns` only, so the
+// recognizer output has to land in that array immediately — including when the
+// speaker is an admin whose `speakerId` is the room host.
+export const speakerLiveCaptionTurn = ({
+  groupId,
+  turnId,
+  speakerId,
+  speakerLanguage = null,
+  originalText = "",
+  revision = 1,
+} = {}) => ({
+  groupId: String(groupId ?? ""),
+  turnId,
+  kind: "voice",
+  speakerId: String(speakerId ?? ""),
+  speakerLanguage: speakerLanguage ? String(speakerLanguage) : null,
+  state: "recording",
+  transcript: {
+    originalText: String(originalText ?? ""),
+    transcriptRevision: Number(revision) || 0,
+    revision: Number(revision) || 0,
+  },
+  translations: {},
+});
+
 // The admin toggle's single source of wording (never a raw emoji, never a bare boolean).
 export const officialModeLabel = ({ officialMode = true } = {}) =>
   officialMode ? "Live translation: ON" : "Live translation: OFF";

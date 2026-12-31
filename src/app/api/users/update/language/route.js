@@ -1,6 +1,8 @@
 import { verifyFirebaseToken } from "@/lib/server/auth";
 import { getDB } from "@/lib/server/db";
 import { ApiError, handleApiError, json } from "@/lib/server/http";
+import { groupService } from "@/lib/server/groupsFactory";
+import { isValidLanguageCode, normalizeLanguage } from "@/lib/shared/language";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -8,12 +10,9 @@ export const runtime = "nodejs";
 export async function PATCH(request) {
   try {
     const body = await request.json().catch(() => ({}));
-    const { language } = body;
+    const language = normalizeLanguage(body.language);
 
-    if (
-      typeof language !== "string" ||
-      !/^[a-z]{2,3}$/.test(language)
-    ) {
+    if (!isValidLanguageCode(language)) {
       throw new ApiError(400, "Please provide a valid language code.");
     }
 
@@ -31,6 +30,7 @@ export async function PATCH(request) {
       {
         returnDocument: "after",
         projection: {
+          _id: 1,
           firebaseUid: 1,
           displayName: 1,
           email: 1,
@@ -42,6 +42,13 @@ export async function PATCH(request) {
 
     if (!result) {
       throw new ApiError(404, "User not found.");
+    }
+
+    // Keep room target-language sets in sync with the saved profile language, then
+    // drop the in-memory caches so the next live snapshot translates into the new
+    // language instead of waiting out the TTL.
+    if (result._id) {
+      await groupService().onUserLanguageChanged({ userId: result._id, language }).catch(() => {});
     }
 
     return json({

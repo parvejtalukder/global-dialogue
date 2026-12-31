@@ -131,14 +131,13 @@ test("flipping to the lobby stops translation on the VERY NEXT snapshot (native 
     groupId: world.groupId,
     officialMode: false,
   });
-  const after = await world.snapshot(world.speaker, a.turn.turnId, "switch-session", 2, "hello lobby");
-  assert.equal(after.outcome, "accepted");
-  assert.equal(world.batchCalls.length, 1, "the lobby makes NO provider call");
-  assert.equal(
-    world.turn(a.turn.turnId).transcript.originalText,
-    "hello lobby",
-    "the native caption is still delivered"
+  assert.equal(world.turn(a.turn.turnId).state, "final", "leaving Live Show finalizes the open turn");
+  await assert.rejects(
+    () => world.snapshot(world.speaker, a.turn.turnId, "switch-session", 2, "hello lobby"),
+    (error) => error.status === 403
   );
+  assert.equal(world.batchCalls.length, 2, "the closing finalize still translates while the show is on");
+  assert.equal(world.batchCalls[1].mode, "final");
 });
 
 // ---- CONCURRENT SPEAKERS ------------------------------------------------------------

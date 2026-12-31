@@ -1,6 +1,7 @@
 // Client-side group helpers (pure). Revision-aware merging + reader-language
 // selection so history and live events combine consistently.
 import { isDeletedMessage } from "../shared/messages.js";
+import { normalizeLanguage, sameLanguage } from "../shared/language.js";
 
 // PER-LANGUAGE, REVISION-AWARE TRANSLATION MERGE.
 //
@@ -78,10 +79,11 @@ export const mergeTurns = (existing, incoming) => {
 export const readerText = (turn, language) => {
   if (isDeletedMessage(turn)) return { text: "", showing: "source", stale: false };
   const original = turn?.transcript?.originalText || "";
-  const lang = (language || "").trim().toLowerCase();
-  const source = (turn?.speakerLanguage || "").trim().toLowerCase();
-  if (!lang || lang === source) return { text: original, showing: "source", stale: false };
-  const tr = turn?.translations?.[lang];
+  const lang = normalizeLanguage(language);
+  const source = normalizeLanguage(turn?.speakerLanguage);
+  if (!lang || sameLanguage(lang, source)) return { text: original, showing: "source", stale: false };
+  const translations = turn?.translations || {};
+  const tr = translations[lang] || Object.entries(translations).find(([key]) => sameLanguage(key, lang))?.[1];
   if (!tr || !tr.text) return { text: original, showing: "source", stale: false };
   if (tr.status === "failed") {
     return { text: tr.text || original, showing: tr.text ? "translated-stale" : "source", stale: true };

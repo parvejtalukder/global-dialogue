@@ -11,45 +11,10 @@ export const providerError = (code, message, status) => {
 };
 
 // ---- LANGUAGE IDENTITY ----------------------------------------------------------------
-//
-// A language tag is `language[-Script][-REGION]` (`en`, `bn`, `en-US`, `zh-Hans`, `sr-Latn`).
-// Two tags describe the SAME language when their primary subtag matches AND their scripts do
-// not contradict each other (a missing script is a wildcard). This matters more than it looks:
-//
-//   `en` vs `en-US`      -> SAME language (a reader asking for `en-US` is already served by an
-//                           English transcript; asking Azure to "translate" it can only echo)
-//   `zh-Hans`/`zh-Hant`  -> DIFFERENT (a Chinese reader must never accept the other script)
-//   `sr-Latn`/`sr-Cyrl`  -> DIFFERENT
-//
-// Comparing the RAW strings (the previous behaviour) made `en` and `en-US` "different", so the
-// provider was asked to translate English into English. Azure echoes the text, the output
-// contract rejects an unchanged echo as `provider_invalid_output`, the translation is stored as
-// FAILED, and the reader silently falls back to the original language.
-const SCRIPT_TAG = /^[a-z]{4}$/i;
-
-export const languageParts = (code) => {
-  const tag = String(code ?? "")
-    .trim()
-    .replace(/_/g, "-")
-    .toLowerCase();
-  if (!tag) return { language: "", script: null, tag: "" };
-  const [language = "", ...rest] = tag.split("-");
-  const script = rest.find((part) => SCRIPT_TAG.test(part)) || null;
-  return { language, script, tag };
-};
-
-// Primary subtag only ("en-US" -> "en"). Used for room/reader comparisons.
-export const baseLanguage = (code) => languageParts(code).language;
-
-export const sameLanguage = (left, right) => {
-  const a = languageParts(left);
-  const b = languageParts(right);
-  if (!a.language || !b.language) return false;
-  if (a.language !== b.language) return false;
-  // A script-less tag matches either script (it cannot contradict).
-  if (a.script && b.script) return a.script === b.script;
-  return true;
-};
+// Canonical implementation lives in the shared module so the caption/reader path and the
+// translator apply the SAME `en` == `en-US` rule. Re-exported here so existing server
+// callers keep importing from this file.
+export { baseLanguage, languageParts, sameLanguage } from "../shared/language.js";
 
 // ---- PROVIDER HTTP STATUS -------------------------------------------------------------
 //

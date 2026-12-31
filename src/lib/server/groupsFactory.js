@@ -17,7 +17,9 @@ const runTranslation = makeTranslationRunner({ translateText });
 // ONE provider request per spoken snapshot, behind the same shared global gate.
 const runTranslationMany = makeBatchTranslationRunner({ translateMany });
 
-export const groupService = () =>
+const GROUP_SERVICE_KEY = "__kkiGlobalDialogueGroupService";
+
+const buildGroupService = () =>
   createGroupService({
     getDB,
     translateText,
@@ -26,6 +28,8 @@ export const groupService = () =>
     getIO,
     runTranslation,
     runTranslationMany,
+    // Live snapshots emit native text immediately; translation continues off the HTTP path.
+    awaitLiveTranslations: false,
     // Group images reuse the DM uploader/destroyer so both products share ONE
     // validation + Cloudinary contract (`kki/messages`, metadata stripped).
     uploadImage: uploadMessageImage,
@@ -55,3 +59,11 @@ export const groupService = () =>
     },
   });
 
+// Process/module singleton so the 20s room-language cache and 15s officialMode cache
+// survive across requests. `globalThis` keeps the same instance through Next.js HMR.
+export const groupService = () => {
+  if (!globalThis[GROUP_SERVICE_KEY]) {
+    globalThis[GROUP_SERVICE_KEY] = buildGroupService();
+  }
+  return globalThis[GROUP_SERVICE_KEY];
+};

@@ -357,6 +357,11 @@ const useGroupMeeting = ({
       }
       setConnectedAt(Date.now());
       setStatus(MEETING_STATUS.CONNECTED);
+      const sources = payload.canPublishSources;
+      if (Array.isArray(sources) && !sources.includes("microphone")) {
+        setMicPermissionAllowed(false);
+        setNotice("Your microphone is muted by the host.");
+      }
       sync();
       void refreshDevices();
       return room;

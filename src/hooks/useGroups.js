@@ -16,16 +16,22 @@ import {
   shouldRequestHistory,
 } from "@/lib/client/groupLanguage";
 import { toSpeechLocale } from "@/lib/speech/languages";
-import { AUTO_FINALIZE_SILENCE_MS } from "@/lib/client/meeting";
+import { AUTO_FINALIZE_SILENCE_MS, speakerLiveCaptionTurn } from "@/lib/client/meeting";
 import {
-  classifySpeechError,
-  detectSpeechRecognition,
   isCurrentSession,
   joinWithoutOverlap,
+  shouldStopForVisibility,
   trimOverlapPrefix,
   FINALIZE_WATCHDOG_MS,
 } from "@/lib/client/voice/recognition";
+import {
+  createBrowserSttSession,
+  isBrowserSttAvailable,
+  speechUnavailableMessage,
+} from "@/lib/client/voice/sttAdapter";
 import { recordVoiceEvent, voiceDiagnosticsSnapshot } from "@/lib/client/voice/diagnostics";
+
+const SNAPSHOT_DEBOUNCE_MS = 250;
 
 const newSessionId = () =>
   typeof crypto !== "undefined" && crypto.randomUUID
@@ -78,6 +84,7 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
   const finalsRef = useRef("");
   const interimRef = useRef("");
   const lastSentRef = useRef("");
+  const localCaptionRevRef = useRef(0);
   const startingRef = useRef(false);
   const voiceGenRef = useRef(0);
   const turnsRef = useRef([]);
@@ -232,7 +239,7 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
       setTurns([]);
       setJoinRequests([]);
       const id = group._id;
-      groupIdRef.current = id;
+      groupIdRef.current = String(id ?? "");
       // The room reads in the member's saved profile language — the only language there
       // is now. Record it for this group and abandon any in-flight preparation for the
       // previously open one.
@@ -549,6 +556,8 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
   const listeningRef = useRef(false);
   const silenceTimerRef = useRef(null);
   const restartTimerRef = useRef(null);
+  const snapshotTimerRef = useRef(null);
+  const pendingSnapshotRef = useRef(null);
 
   const clearVoiceTimers = useCallback(() => {
     if (silenceTimerRef.current) {
@@ -559,24 +568,78 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
       clearTimeout(restartTimerRef.current);
       restartTimerRef.current = null;
     }
+    if (snapshotTimerRef.current) {
+      clearTimeout(snapshotTimerRef.current);
+      snapshotTimerRef.current = null;
+    }
+    pendingSnapshotRef.current = null;
   }, []);
 
-  const sendSnapshot = useCallback(async (text, gen) => {
+  // CaptionBoard only renders `turns`. Put the speaker's recognized words there on
+  // this client immediately so the person talking — including an admin — sees their
+  // own live caption even before PATCH/`groupTurn`/poll lands.
+  const mergeSpeakerCaption = useCallback((text) => {
+    const turnId = activeTurnRef.current;
+    const groupId = groupIdRef.current;
+    const originalText = String(text ?? "").trim();
+    if (turnId == null || !groupId || !originalText) return;
+    localCaptionRevRef.current += 1;
+    setTurns((prev) =>
+      mergeTurns(prev, [
+        speakerLiveCaptionTurn({
+          groupId,
+          turnId,
+          speakerId: String(dbUser?._id ?? ""),
+          speakerLanguage: normalizeLanguage(dbUser?.language) || null,
+          originalText,
+          revision: localCaptionRevRef.current,
+        }),
+      ])
+    );
+  }, [dbUser]);
+
+  const flushSnapshot = useCallback(async () => {
+    const pending = pendingSnapshotRef.current;
+    pendingSnapshotRef.current = null;
+    if (snapshotTimerRef.current) {
+      clearTimeout(snapshotTimerRef.current);
+      snapshotTimerRef.current = null;
+    }
+    if (!pending) return;
+    const { text, gen } = pending;
     const id = groupIdRef.current;
     const turnId = activeTurnRef.current;
     if (!id || turnId == null) return;
     // Never send from a superseded/revoked session.
     if (gen != null && !isCurrentSession(gen, voiceGenRef.current)) return;
     revRef.current += 1;
-    await apiFetch(`/groups/${id}/turns/${turnId}`, {
-      method: "PATCH",
-      body: JSON.stringify({ sessionId: sessionRef.current, revision: revRef.current, originalText: text }),
-    }).catch(() => {});
+    try {
+      const res = await apiFetch(`/groups/${id}/turns/${turnId}`, {
+        method: "PATCH",
+        body: JSON.stringify({ sessionId: sessionRef.current, revision: revRef.current, originalText: text }),
+      });
+      // CaptionBoard reads `turns`. Socket `groupTurn` is the fan-out path; the PATCH
+      // body is the speaker's own authoritative snapshot and must land locally even
+      // when realtime is unavailable.
+      if (res?.data?.turn) setTurns((prev) => mergeTurns(prev, [res.data.turn]));
+    } catch {
+      /* live captions are best-effort on a dropped snapshot */
+    }
   }, []);
+
+  const sendSnapshot = useCallback((text, gen) => {
+    pendingSnapshotRef.current = { text, gen };
+    if (snapshotTimerRef.current) clearTimeout(snapshotTimerRef.current);
+    snapshotTimerRef.current = setTimeout(() => {
+      snapshotTimerRef.current = null;
+      void flushSnapshot();
+    }, SNAPSHOT_DEBOUNCE_MS);
+  }, [flushSnapshot]);
 
   // STOP = close the turn (bounded), stop the recognizer and stop auto-restarting it.
   const stopSpeaking = useCallback(async () => {
     listeningRef.current = false;
+    await flushSnapshot();
     voiceGenRef.current += 1; // invalidate any in-flight recognition callbacks
     clearVoiceTimers();
     const rec = recRef.current;
@@ -607,14 +670,18 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
       const body = JSON.stringify({ sessionId, revision: revRef.current, originalText: text });
       // Bounded: never block the UI forever if the network stalls.
       await Promise.race([
-        apiFetch(`/groups/${id}/turns/${turnId}/finalize`, { method: "POST", body }).catch((err) => {
-          setError(err.message || "Could not finalize the turn.");
-        }),
+        apiFetch(`/groups/${id}/turns/${turnId}/finalize`, { method: "POST", body })
+          .then((res) => {
+            if (res?.data?.turn) setTurns((prev) => mergeTurns(prev, [res.data.turn]));
+          })
+          .catch((err) => {
+            setError(err.message || "Could not finalize the turn.");
+          }),
         new Promise((resolve) => setTimeout(resolve, FINALIZE_WATCHDOG_MS)),
       ]);
     }
     setSpeakerStatus("idle");
-  }, [clearVoiceTimers]);
+  }, [clearVoiceTimers, flushSnapshot]);
 
   const startSpeaking = useCallback(async () => {
     const id = groupIdRef.current;
@@ -624,9 +691,8 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
       setError("Translation is off in the pre-show lobby. The host can switch Live Show on.");
       return;
     }
-    const Ctor = detectSpeechRecognition();
-    if (!Ctor) {
-      setError("Speech recognition isn't available in this browser. You can still type.");
+    if (!isBrowserSttAvailable()) {
+      setError(speechUnavailableMessage());
       return;
     }
     if (!dbUser?.language) {
@@ -647,6 +713,7 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
 
     const resetBuffers = () => {
       revRef.current = 0;
+      localCaptionRevRef.current = 0;
       finalsRef.current = "";
       interimRef.current = "";
       lastSentRef.current = "";
@@ -671,6 +738,7 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
       }
       resetBuffers();
       activeTurnRef.current = createdTurnId;
+      if (started?.data?.turn) setTurns((prev) => mergeTurns(prev, [started.data.turn]));
       setSpeakerStatus("recording");
       setSpeaking(true);
     };
@@ -686,7 +754,11 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
       await apiFetch(`/groups/${id}/turns/${turnId}/finalize`, {
         method: "POST",
         body: JSON.stringify({ sessionId, revision: revRef.current, originalText: text }),
-      }).catch(() => {});
+      })
+        .then((res) => {
+          if (res?.data?.turn) setTurns((prev) => mergeTurns(prev, [res.data.turn]));
+        })
+        .catch(() => {});
       resetBuffers();
     };
 
@@ -704,6 +776,7 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
     const rotate = async () => {
       if (!isCurrentSession(gen, voiceGenRef.current) || !listeningRef.current) return;
       if (activeTurnRef.current == null) return;
+      await flushSnapshot();
       await finalizeActive();
       if (!isCurrentSession(gen, voiceGenRef.current) || !listeningRef.current) return;
       try {
@@ -720,61 +793,65 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
 
     const startEngine = () => {
       if (!isCurrentSession(gen, voiceGenRef.current) || !listeningRef.current) return;
-      const rec = new Ctor();
-      rec.continuous = true;
-      rec.interimResults = true;
       // Recognition language comes from the sender's SAVED PROFILE (no dropdown).
-      rec.lang = toSpeechLocale(dbUser.language) || dbUser.language;
-      rec.onresult = (event) => {
-        if (!isCurrentSession(gen, voiceGenRef.current)) return; // stale callback
-        armSilence(); // any recognized word postpones the automatic finalize
-        let interim = "";
-        for (let i = event.resultIndex; i < event.results.length; i += 1) {
-          const result = event.results[i];
-          const chunk = (result[0] && result[0].transcript) || "";
-          if (result.isFinal) {
-            // CONTENT-LEVEL guard: mobile engines re-deliver the same final under a new
-            // result index or a new engine instance, so identity-keyed bookkeeping cannot
-            // see it. joinWithoutOverlap drops a pure re-delivery and trims a partially
-            // repeated phrase to its genuinely new words instead of appending it again.
-            finalsRef.current = joinWithoutOverlap(finalsRef.current, chunk);
-          } else {
-            interim += chunk;
+      const rec = createBrowserSttSession({
+        language: toSpeechLocale(dbUser.language) || dbUser.language,
+        onResult: (event) => {
+          if (!isCurrentSession(gen, voiceGenRef.current)) return; // stale callback
+          armSilence(); // any recognized word postpones the automatic finalize
+          let interim = "";
+          for (let i = event.resultIndex; i < event.results.length; i += 1) {
+            const result = event.results[i];
+            const chunk = (result[0] && result[0].transcript) || "";
+            if (result.isFinal) {
+              // CONTENT-LEVEL guard: mobile engines re-deliver the same final under a new
+              // result index or a new engine instance, so identity-keyed bookkeeping cannot
+              // see it. joinWithoutOverlap drops a pure re-delivery and trims a partially
+              // repeated phrase to its genuinely new words instead of appending it again.
+              finalsRef.current = joinWithoutOverlap(finalsRef.current, chunk);
+            } else {
+              interim += chunk;
+            }
           }
-        }
-        // The hypothesis REPLACES the previous one and must not re-state confirmed words,
-        // or the snapshot (which becomes the stored turn) would contain them twice.
-        const hypothesis = trimOverlapPrefix(finalsRef.current, interim);
-        interimRef.current = hypothesis;
-        const cumulative = joinWithoutOverlap(finalsRef.current, hypothesis);
-        if (cumulative && cumulative !== lastSentRef.current) {
-          lastSentRef.current = cumulative;
-          void sendSnapshot(cumulative, gen);
-        }
-      };
-      rec.onerror = (event) => {
-        if (!isCurrentSession(gen, voiceGenRef.current)) return;
-        const info = classifySpeechError(event?.error);
-        // A silent open microphone legitimately reports `no-speech`; the auto-finalize timer
-        // already handles silence, so this must not tear the show down.
-        if (info.code === "no-speech") return;
-        setError(info.message);
-        recordVoiceEvent("group_error", info.code, { active: false });
-        if (info.terminal) void stopSpeaking();
-      };
-      rec.onend = () => {
-        if (!isCurrentSession(gen, voiceGenRef.current)) return;
-        recRef.current = null;
-        if (!listeningRef.current) return;
-        // AUTO-RESTART ON UTTERANCE END: mobile engines end the session at every pause. A short
-        // delay avoids the engine's own "already started" race; the turn and its buffers stay.
-        restartTimerRef.current = setTimeout(() => {
-          restartTimerRef.current = null;
-          if (isCurrentSession(gen, voiceGenRef.current) && listeningRef.current && !recRef.current) {
-            engine?.();
+          // The hypothesis REPLACES the previous one and must not re-state confirmed words,
+          // or the snapshot (which becomes the stored turn) would contain them twice.
+          const hypothesis = trimOverlapPrefix(finalsRef.current, interim);
+          interimRef.current = hypothesis;
+          const cumulative = joinWithoutOverlap(finalsRef.current, hypothesis);
+          if (cumulative && cumulative !== lastSentRef.current) {
+            lastSentRef.current = cumulative;
+            mergeSpeakerCaption(cumulative);
+            void sendSnapshot(cumulative, gen);
           }
-        }, 250);
-      };
+        },
+        onError: (info) => {
+          if (!isCurrentSession(gen, voiceGenRef.current)) return;
+          // A silent open microphone legitimately reports `no-speech`; the auto-finalize timer
+          // already handles silence, so this must not tear the show down.
+          if (info?.code === "no-speech") return;
+          setError(info?.message || "Recognition error.");
+          recordVoiceEvent("group_error", info?.code, { active: false });
+          if (info?.terminal) void stopSpeaking();
+        },
+        onEnd: () => {
+          if (!isCurrentSession(gen, voiceGenRef.current)) return;
+          recRef.current = null;
+          if (!listeningRef.current) return;
+          // AUTO-RESTART ON UTTERANCE END: mobile engines end the session at every pause. A short
+          // delay avoids the engine's own "already started" race; the turn and its buffers stay.
+          restartTimerRef.current = setTimeout(() => {
+            restartTimerRef.current = null;
+            if (isCurrentSession(gen, voiceGenRef.current) && listeningRef.current && !recRef.current) {
+              engine?.();
+            }
+          }, 250);
+        },
+      });
+      if (!rec) {
+        setError(speechUnavailableMessage());
+        void stopSpeaking();
+        return;
+      }
       recRef.current = rec;
       try {
         rec.start();
@@ -818,7 +895,26 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
     } finally {
       startingRef.current = false;
     }
-  }, [detail, iHoldFloor, floor, dbUser, sendSnapshot, stopSpeaking]);
+  }, [detail, iHoldFloor, floor, dbUser, mergeSpeakerCaption, sendSnapshot, stopSpeaking, flushSnapshot]);
+
+  // Backgrounding / phone lock: never leave a live caption session running when the tab is
+  // hidden, matching the DM voice behaviour.
+  useEffect(() => {
+    const onVisibility = () => {
+      if (shouldStopForVisibility(document.visibilityState, listeningRef.current)) {
+        void stopSpeaking();
+      }
+    };
+    const onPageHide = () => {
+      if (listeningRef.current) void stopSpeaking();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", onPageHide);
+    };
+  }, [stopSpeaking]);
 
 
   // Keep a cursor ref of the newest turnId for bounded reconnect catch-up.
@@ -829,7 +925,7 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
   // ---- realtime (isolated from direct-message events) ----
   useEffect(() => {
     if (!socket) return undefined;
-    const sameGroup = (payload) => String(payload?.groupId) === groupIdRef.current;
+    const sameGroup = (payload) => String(payload?.groupId) === String(groupIdRef.current);
     const onFloor = (payload) => {
       if (!sameGroup(payload)) return;
       setDetail((d) => (d ? { ...d, floor: payload.floor ?? d.floor } : d));
@@ -860,7 +956,9 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
       if (!sameGroup(payload)) return;
       setMuteAllAt((value) => value + 1);
       const byMe = String(payload?.by ?? "") === currentUserId;
-      if (!byMe && recRef.current) void stopSpeaking();
+      // Admins keep their own live turn: mute-all is a guest control, and the panel
+      // already skips force-muting an admin microphone.
+      if (!byMe && !adminUser && recRef.current) void stopSpeaking();
     };
     const onAllowMics = (payload) => {
       if (!sameGroup(payload)) return;
@@ -890,7 +988,7 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
       if (sameGroup(payload)) void refreshDetail(payload.groupId).catch(() => {});
     };
     const onTurn = (turn) => {
-      if (String(turn?.groupId) === groupIdRef.current) {
+      if (String(turn?.groupId) === String(groupIdRef.current)) {
         setTurns((prev) => mergeTurns(prev, [turn]));
         // A moderator closed OUR turn (end/interrupt) while the recognizer kept running: stop
         // cleanly instead of streaming revisions the server would refuse.
@@ -999,6 +1097,9 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
     socket.on("groupTurn", onTurn);
     socket.on("groupMembership", onMembership);
     socket.on("groupJoinRequest", onJoinRequest);
+    // The socket can already be connected before this effect attaches. A missed
+    // `connect` would leave the admin (and every speaker) outside `groupTurn`.
+    if (socket.connected) void onConnect();
     return () => {
       socket.off("connect", onConnect);
       socket.off("disconnect", onDisconnect);
@@ -1038,6 +1139,47 @@ const useGroups = ({ socket, dbUser, isSystemAdmin = false }) => {
     const timer = setInterval(send, 7000);
     return () => clearInterval(timer);
   }, [speaking]);
+
+  // Live caption catch-up when Socket.IO/`groupTurn` is unavailable. CaptionBoard
+  // only renders `turns`, so a dropped realtime channel must not hide speech that
+  // the server already accepted.
+  useEffect(() => {
+    const id = selected?._id ? String(selected._id) : "";
+    if (!id) return undefined;
+    // Keep catch-up alive while this client is speaking: a connected socket that
+    // missed `group:join` would otherwise hide the speaker's own live caption.
+    if (connectionStatus === "connected" && !speaking) return undefined;
+    let cancelled = false;
+    const pull = async () => {
+      if (cancelled || String(groupIdRef.current) !== id) return;
+      try {
+        let cursor = null;
+        for (const turn of turnsRef.current) {
+          const stamp = turn?.updatedAt || turn?.createdAt;
+          if (!stamp) continue;
+          if (!cursor || new Date(stamp).getTime() > new Date(cursor.updatedAt).getTime()) {
+            cursor = { updatedAt: stamp, id: turn?._id };
+          }
+        }
+        const qs = new URLSearchParams({ limit: "50" });
+        if (cursor?.updatedAt) {
+          qs.set("sinceUpdatedAt", new Date(cursor.updatedAt).toISOString());
+          qs.set("sinceId", String(cursor.id ?? ""));
+        }
+        const res = await apiFetch(`/groups/${id}/updates?${qs.toString()}`);
+        const missed = res?.data?.turns ?? [];
+        if (!cancelled && missed.length) setTurns((prev) => mergeTurns(prev, missed));
+      } catch {
+        /* next tick retries */
+      }
+    };
+    const timer = setInterval(pull, 1000);
+    void pull();
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [selected?._id, connectionStatus, speaking]);
 
   const effectiveSpeakerStatus =
     speaking || speakerStatus === "recording"

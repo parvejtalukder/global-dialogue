@@ -126,12 +126,20 @@ export const meetingRoomName = (groupId) => `group-${String(groupId)}`;
 // Participant metadata travels as a JSON STRING (LiveKit's own contract). It is display
 // data only - the AUTHORITATIVE identity is the JWT `sub`, and `canSpeak` is recomputed
 // server-side on every token issue.
-export const buildParticipantMetadata = ({ displayName, photoURL, language, canSpeak, officialMode } = {}) =>
+export const buildParticipantMetadata = ({
+  displayName,
+  photoURL,
+  language,
+  canSpeak,
+  officialMode,
+  moderator = false,
+} = {}) =>
   JSON.stringify({
     displayName: displayName ?? null,
     photoURL: photoURL ?? null,
     language: language ?? null,
     canSpeak: Boolean(canSpeak),
+    moderator: Boolean(moderator),
     // Informational: the room mode at join time. Authoritative state is the group document, and
     // a live toggle is broadcast (and enforced at the SFU), never inferred from this snapshot.
     officialMode: officialMode === true,
@@ -167,11 +175,15 @@ export const mintParticipantToken = ({
   room,
   ttlSeconds = LIVEKIT_TOKEN_TTL_SECONDS,
   nowMs = Date.now(),
+  canPublishSources = DEFAULT_PUBLISH_SOURCES,
 }) => {
   if (!apiKey || !apiSecret) throw new Error("LiveKit is not configured.");
   if (!identity) throw new Error("A participant identity is required.");
   if (!room) throw new Error("A room name is required.");
   const iat = Math.floor(nowMs / 1000);
+  const sources = Array.isArray(canPublishSources) && canPublishSources.length > 0
+    ? [...canPublishSources]
+    : [...DEFAULT_PUBLISH_SOURCES];
   return encodeJwt({
     header: { alg: "HS256", typ: "JWT" },
     secret: apiSecret,
@@ -190,9 +202,9 @@ export const mintParticipantToken = ({
         canPublish: true,
         canSubscribe: true,
         canPublishData: true,
-        // Native voice + video travel over the SFU. The microphone is ALSO the transcription
-        // input, driven by the single floor-gated mic in the meeting controls.
-        canPublishSources: [...DEFAULT_PUBLISH_SOURCES],
+        // Native voice + video travel over the SFU. A mute-all remint narrows this
+        // list so a reconnect cannot restore a guest microphone the host revoked.
+        canPublishSources: sources,
       },
     },
   });

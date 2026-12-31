@@ -18,6 +18,7 @@ export const meetingService = () =>
     // ONE membership implementation for both planes.
     requireParticipation: (groupId, actor) => groupService().requireParticipation(groupId, actor),
     requireGroupAdmin: (groupId, actor) => groupService().requireGroupAdmin(groupId, actor),
+    recoverStale: (args) => groupService().recoverStale(args),
     // Token minting is local (HS256); no provider round-trip and no server SDK.
     issueToken: (args) => mintParticipantToken(args),
     removeParticipant,

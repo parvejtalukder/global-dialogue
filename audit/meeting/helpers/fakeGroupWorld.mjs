@@ -57,9 +57,11 @@ const matches = (doc, filter = {}) => {
       if ("$exists" in cond && Boolean(value !== undefined) !== Boolean(cond.$exists)) return false;
       if ("$ne" in cond && same(value, cond.$ne)) return false;
       if ("$in" in cond && !cond.$in.some((candidate) => same(value, candidate))) return false;
-      if ("$lt" in cond && !(typeof value === "number" && value < cond.$lt)) return false;
-      if ("$lte" in cond && !(typeof value === "number" && value <= cond.$lte)) return false;
-      if ("$gt" in cond && !(typeof value === "number" && value > cond.$gt)) return false;
+      const comparable = (item) => (item instanceof Date ? item.getTime() : item);
+      if ("$lt" in cond && !(comparable(value) < comparable(cond.$lt))) return false;
+      if ("$lte" in cond && !(comparable(value) <= comparable(cond.$lte))) return false;
+      if ("$gt" in cond && !(comparable(value) > comparable(cond.$gt))) return false;
+      if ("$gte" in cond && !(comparable(value) >= comparable(cond.$gte))) return false;
       continue;
     }
     if (!same(value, cond)) return false;
@@ -160,6 +162,7 @@ export const createGroupWorld = ({
   translateManyImpl = null,
   muteAllGuestsImpl = null,
   allowGuestMicsImpl = null,
+  awaitLiveTranslations = true,
 } = {}) => {
   const store = {
     groups: [],
@@ -198,15 +201,16 @@ export const createGroupWorld = ({
   });
   store.users.push(admin, speaker, ...memberActors);
   store.group_members.push({
+    _id: new ObjectId(),
     groupId,
     userId: adminId,
     status: "active",
     role: "groupAdmin",
     joinedAt: new Date(),
   });
-  store.group_members.push({ groupId, userId: speakerId, status: "active", role: "member" });
+  store.group_members.push({ _id: new ObjectId(), groupId, userId: speakerId, status: "active", role: "member" });
   for (const reader of memberActors) {
-    store.group_members.push({ groupId, userId: reader._id, status: "active", role: "member" });
+    store.group_members.push({ _id: new ObjectId(), groupId, userId: reader._id, status: "active", role: "member" });
   }
 
   // Two translation recorders: the per-language path and the BATCHED path production wires
@@ -250,6 +254,7 @@ export const createGroupWorld = ({
       in: () => ({ socketsLeave: () => {} }),
     }),
     now: () => new Date(),
+    awaitLiveTranslations,
   });
 
   return {

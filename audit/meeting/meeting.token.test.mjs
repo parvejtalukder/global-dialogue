@@ -64,8 +64,20 @@ test("participant token carries the joinable room grant and the server identity"
     photoURL: null,
     language: "bn",
     canSpeak: true,
+    moderator: false,
     officialMode: true,
   });
+});
+
+test("a mute-all remint can narrow publish sources so a guest cannot restore the microphone", () => {
+  const token = mintParticipantToken({
+    apiKey: KEY,
+    apiSecret: SECRET,
+    identity: "guest",
+    room: meetingRoomName("abc"),
+    canPublishSources: ["camera"],
+  });
+  assert.deepEqual(decodeJwt(token).payload.video.canPublishSources, ["camera"]);
 });
 
 test("admin token is room-scoped and NOT joinable", () => {

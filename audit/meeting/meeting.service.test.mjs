@@ -24,6 +24,7 @@ test("the default group issues { token, url, roomName } with the SERVER identity
     photoURL: "https://cdn.test/a.png",
     language: "bn",
     canSpeak: false,
+    moderator: false,
     // The room mode travels with the token metadata (display data; the group document stays
     // authoritative and a live toggle is broadcast).
     officialMode: true,
@@ -42,12 +43,12 @@ test("a second join reuses the same live meeting (no duplicate start)", async ()
   assert.equal(store.group_meetings.length, 1);
 });
 
-test("the FLOOR holder may speak", async () => {
+test("the FLOOR holder is not a mute-all exemption in a Live Show", async () => {
   const { service } = makeService({
     floor: { turnId: 3, speakerId: ACTOR._id, state: "recording" },
   });
   const result = await service.issueMeetingToken({ actor: ACTOR, groupId: String(DEFAULT_ID) });
-  assert.equal(result.canSpeak, true);
+  assert.equal(result.canSpeak, false, "Live Show canSpeak marks moderators, not the spotlight");
 });
 
 test("a moderator may speak without the floor", async () => {

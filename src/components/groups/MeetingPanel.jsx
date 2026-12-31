@@ -7,7 +7,7 @@
  * media elements the SDK attaches into.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   Captions,
   ChevronLeft,
@@ -40,6 +40,7 @@ import {
 } from "lucide-react";
 import useGroupMeeting from "@/hooks/useGroupMeeting";
 import apiFetch from "@/utils/apiFetch";
+import { isBrowserSttAvailable, speechUnavailableMessage } from "@/lib/client/voice/sttAdapter";
 import {
   MEETING_BUBBLE_PAGE_SIZE,
   MEETING_LAYOUT_MODES,
@@ -501,6 +502,11 @@ const MeetingPanel = ({
   // Pre-join preferences
   const [preJoinCamera, setPreJoinCamera] = useState(true);
   const [preJoinMic, setPreJoinMic] = useState(false);
+  const speechAvailable = useSyncExternalStore(
+    () => () => {},
+    () => isBrowserSttAvailable(),
+    () => true
+  );
 
   // Live call duration clock
   const [elapsedMs, setElapsedMs] = useState(0);
@@ -812,6 +818,13 @@ const MeetingPanel = ({
           }
           ownsMicRef.current = true;
           if (officialMode) {
+            if (startTimerRef.current) clearTimeout(startTimerRef.current);
+            startTimerRef.current = setTimeout(() => {
+              startTimerRef.current = null;
+              if (!mountedRef.current || speakingRef.current) return;
+              startingRef.current = false;
+              void meeting.requestMic(false);
+            }, UNIFIED_MIC_START_TIMEOUT_MS);
             try {
               await Promise.resolve(onStart?.());
             } catch {
@@ -931,7 +944,7 @@ const MeetingPanel = ({
       ref={stageContainerRef}
       className="relative flex min-h-0 flex-1 flex-col bg-white"
     >
-      <header className="flex shrink-0 items-center gap-2 border-b border-slate-200 px-2 py-2">
+      <header className="flex shrink-0 items-center gap-2 border-b border-slate-200 px-2 py-2 pt-[max(0.5rem,env(safe-area-inset-top))]">
         <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-50 text-amber-600">
           <Video className="h-4 w-4" aria-hidden="true" />
         </span>
@@ -1642,8 +1655,14 @@ const MeetingPanel = ({
             </div>
           )}
 
+          {officialMode && !speechAvailable && (
+            <p className="shrink-0 border-t border-amber-100 bg-amber-50 px-3 py-1.5 text-[11px] leading-4 text-amber-800">
+              {speechUnavailableMessage()}
+            </p>
+          )}
+
           {/* Call controls */}
-          <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-t border-slate-200 px-2 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
+          <div className="flex max-h-[4.5rem] shrink-0 flex-nowrap items-center gap-1.5 overflow-x-auto border-t border-slate-200 px-2 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] [&>button]:shrink-0">
             {/* UNIFIED MIC */}
             <button
               type="button"
